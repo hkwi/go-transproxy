@@ -282,7 +282,7 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *
 		}
 	}
 	return waitForProxyShutdown(sig, listeners.Failures(), listeners.ProxyClientConnections, func() error {
-		return shutdownProxies(removeRedirects, listeners.Close, dnsProxy.Stop)
+		return shutdownProxies(listeners.StopAccepting, removeRedirects, listeners.Close, dnsProxy.Stop)
 	})
 }
 
@@ -328,9 +328,10 @@ func reserveIPTablesCleanupFDs() (func(), error) {
 	return release, nil
 }
 
-func shutdownProxies(removeRedirects func() error, closeListeners, stopDNS func()) error {
+func shutdownProxies(stopAccepting func(), removeRedirects func() error, closeListeners, stopDNS func()) error {
 	var err error
 	if removeRedirects != nil {
+		stopAccepting()
 		err = removeRedirects()
 		if err != nil {
 			err = fmt.Errorf("remove iptables rules: %v", err)

@@ -130,7 +130,11 @@ func startDNSListener(addr, network string, failures *ListenerGroup, handler dns
 	var socket io.Closer
 	switch network {
 	case "tcp":
-		l, err := net.Listen(network, addr)
+		tcp, err := net.Listen(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		l, err := failures.manageTCP(tcp.(*net.TCPListener))
 		if err != nil {
 			return nil, err
 		}

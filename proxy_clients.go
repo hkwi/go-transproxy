@@ -35,16 +35,3 @@ func (c *proxyClientConnections) closed() {
 	c.active--
 	c.mu.Unlock()
 }
-
-type proxyClientListener struct {
-	*net.TCPListener
-	clients *proxyClientConnections
-}
-
-func (l *proxyClientListener) Accept() (net.Conn, error) {
-	conn, err := l.AcceptTCP()
-	if err != nil {
-		return nil, err
-	}
-	return l.clients.track(conn, ""), nil
-}

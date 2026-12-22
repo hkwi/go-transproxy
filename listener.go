@@ -25,6 +25,7 @@ type TCPListener struct {
 	closing      chan struct{}
 	closeOnce    sync.Once
 	proxyClients *proxyClientConnections
+	managed      *managedTCPListener
 }
 
 type TCPConn struct {
@@ -55,7 +56,16 @@ func newTCPListener(listenAddress, category string) (*TCPListener, error) {
 }
 
 func (l *TCPListener) Accept() (net.Conn, error) {
-	return acceptWithRecovery(l.Addr(), l.category, l.accept, time.Now, l.waitForRetry)
+	attempt := l.accept
+	if l.managed != nil {
+		attempt = func() (net.Conn, error) { return l.managed.accept(l.accept) }
+	}
+	conn, err := acceptWithRecovery(l.Addr(), l.category, attempt, time.Now, l.waitForRetry)
+	if err == nil {
+		tc := conn.(*TCPConn)
+		log.Printf("debug: OriginalDST: %s localAddr='%s' remoteAddr='%s'", tc.OrigAddr, tc.LocalAddr(), tc.RemoteAddr())
+	}
+	return conn, err
 }
 
 func (l *TCPListener) Close() error {
@@ -64,14 +74,23 @@ func (l *TCPListener) Close() error {
 			close(l.closing)
 		}
 	})
+	if l.managed != nil {
+		return l.managed.Close()
+	}
 	return l.Listener.Close()
 }
 
 func (l *TCPListener) waitForRetry(delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	var stopping <-chan struct{}
+	if l.managed != nil {
+		stopping = l.managed.stopping
+	}
 	select {
 	case <-l.closing:
+		return false
+	case <-stopping:
 		return false
 	case <-timer.C:
 		return true
@@ -102,7 +121,6 @@ func (l *TCPListener) accept() (net.Conn, error) {
 		return nil, originalDstError{err}
 	}
 
-	log.Printf("debug: OriginalDST: %s localAddr='%s' remoteAddr='%s'", orig, tc.LocalAddr(), tc.RemoteAddr())
 	return l.proxyClients.track(tc, orig.String()), nil
 }
 
@@ -211,7 +229,8 @@ func serveTCP(l *TCPListener, handler func(*TCPConn)) error {
 
 type ListenerGroup struct {
 	mu           sync.Mutex
-	listeners    []net.Listener
+	listeners    []*managedTCPListener
+	stopping     bool
 	closed       bool
 	failures     chan error
 	proxyClients proxyClientConnections
@@ -230,10 +249,15 @@ func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) er
 	if err != nil {
 		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
 	}
+	l.managed, err = g.manageTCP(l.Listener.(*net.TCPListener))
+	if err != nil {
+		return fmt.Errorf("%s: %v", category, err)
+	}
 	if g != nil {
 		l.proxyClients = &g.proxyClients
 	}
-	return g.serve(l, category, func() error { return serve(l) })
+	g.serve(l, category, func() error { return serve(l) })
+	return nil
 }
 
 func (g *ListenerGroup) StartHTTP(addr, category string, handler http.Handler) error {
@@ -244,34 +268,42 @@ func (g *ListenerGroup) startHTTP(addr, category string, handler http.Handler, p
 	if addr == "" {
 		addr = ":http"
 	}
-	l, err := net.Listen("tcp", addr)
+	socket, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
 	}
-	if proxy && g != nil {
-		l = &proxyClientListener{TCPListener: l.(*net.TCPListener), clients: &g.proxyClients}
+	l, err := g.manageTCP(socket.(*net.TCPListener))
+	if err != nil {
+		return fmt.Errorf("%s: %v", category, err)
 	}
-	return g.serve(l, category, func() error { return http.Serve(l, handler) })
+	if proxy && g != nil {
+		l.proxyClients = &g.proxyClients
+	}
+	g.serve(l, category, func() error { return http.Serve(l, handler) })
+	return nil
 }
 
-func (g *ListenerGroup) serve(l net.Listener, category string, serve func() error) error {
+func (g *ListenerGroup) manageTCP(socket *net.TCPListener) (*managedTCPListener, error) {
+	l := &managedTCPListener{TCPListener: socket, stopping: make(chan struct{})}
 	if g != nil {
 		g.mu.Lock()
-		if g.closed {
-			g.mu.Unlock()
-			l.Close()
-			return fmt.Errorf("%s: listener group is closed", category)
+		defer g.mu.Unlock()
+		if g.stopping || g.closed {
+			socket.Close()
+			return nil, fmt.Errorf("listener group is stopping")
 		}
 		g.listeners = append(g.listeners, l)
-		g.mu.Unlock()
 	}
+	return l, nil
+}
+
+func (g *ListenerGroup) serve(l net.Listener, category string, serve func() error) {
 	log.Printf("info: Started listener on %s category='%s'", l.Addr(), category)
 	go func() {
 		err := serve()
 		l.Close()
 		g.reportFailure(fmt.Errorf("%s listener on %s stopped: %v", category, l.Addr(), err))
 	}()
-	return nil
 }
 
 func (g *ListenerGroup) reportFailure(err error) {
@@ -281,11 +313,24 @@ func (g *ListenerGroup) reportFailure(err error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.closed {
+	if !g.stopping && !g.closed {
 		select {
 		case g.failures <- err:
 		default:
 		}
+	}
+}
+
+// StopAccepting interrupts TCP accepts and waits for their setup to finish without releasing the listening sockets.
+func (g *ListenerGroup) StopAccepting() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopping = true
+	for _, l := range g.listeners {
+		l.stopAccepting()
+	}
+	for _, l := range g.listeners {
+		l.inFlight.Wait()
 	}
 }
 
@@ -296,6 +341,7 @@ func (g *ListenerGroup) Close() {
 	g.listeners = nil
 	g.mu.Unlock()
 	for _, l := range listeners {
-		l.Close()
+		l.stopAccepting()
+		l.TCPListener.Close()
 	}
 }
