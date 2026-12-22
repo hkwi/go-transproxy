@@ -42,7 +42,7 @@ var (
 		"Public DNS address (IP[:port]) Note: Your proxy needs to support CONNECT method to the Public DNS port, and the public DNS needs to support TCP")
 
 	tcpProxyDestPorts = fs.String(
-		"tcp-proxy-dports", "22", "TCP Proxy dports, as `port1,port2,...`",
+		"tcp-proxy-dports", "22", "TCP Proxy dports, as `port1,port2,...` (empty disables the incoming TCP redirect)",
 	)
 
 	tcpProxyListenAddress = fs.String(
@@ -138,6 +138,10 @@ func main() {
 }
 
 func runProxies(level colog.Level, exporter *transproxy.Exporter) error {
+	redirects, err := redirectConfigFromFlags()
+	if err != nil {
+		return err
+	}
 	listeners := transproxy.NewListenerGroup()
 	defer listeners.Close()
 	metrics := http.NewServeMux()
@@ -149,7 +153,7 @@ func runProxies(level colog.Level, exporter *transproxy.Exporter) error {
 		return err
 	}
 	if !*explicitProxyOnly {
-		return startAllProxy(level, exporter, listeners)
+		return startAllProxy(level, exporter, listeners, redirects)
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -184,7 +188,7 @@ func normalizeProxyEnvironment() error {
 	return nil
 }
 
-func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *transproxy.ListenerGroup) error {
+func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *transproxy.ListenerGroup, redirects *transproxy.IPTablesConfig) error {
 	np := parseNoProxy(os.Getenv("no_proxy"))
 	// start servers
 	tcpProxy := transproxy.NewTCPProxy(
@@ -244,19 +248,13 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *
 
 	log.Printf("info: All proxy servers started.")
 
-	dnsToPort := toPort(*dnsProxyListenAddress)
-	httpToPort := toPort(*httpProxyListenAddress)
-	httpsToPort := toPort(*httpsProxyListenAddress)
-	tcpToPort := toPort(*tcpProxyListenAddress)
-	tcpDPorts := toPorts(*tcpProxyDestPorts)
-
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sig)
 
 	var t *transproxy.IPTables
 	var releaseCleanupFDs func()
-	if !*disableIPTables {
+	if redirects != nil {
 		var err error
 		releaseCleanupFDs, err = reserveIPTablesCleanupFDs()
 		if err != nil {
@@ -264,21 +262,7 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *
 		}
 		defer releaseCleanupFDs()
 
-		outgoingPublicDNS := dnsProxy.PublicDNS
-		if *dnsOverTCPDisabled || dnsProxy.DNSOverHTTPSEnabled {
-			outgoingPublicDNS = ""
-		}
-		t, err = transproxy.NewIPTables(&transproxy.IPTablesConfig{
-			DNSToPort:               dnsToPort,
-			DNSUDPEnabled:           dnsProxy.Enabled && dnsProxy.EnableUDP,
-			DNSTCPEnabled:           dnsProxy.Enabled && dnsProxy.EnableTCP,
-			DNSInterceptDestination: *dnsInterceptDestination,
-			HTTPToPort:              httpToPort,
-			HTTPSToPort:             httpsToPort,
-			TCPToPort:               tcpToPort,
-			TCPDPorts:               tcpDPorts,
-			PublicDNS:               outgoingPublicDNS,
-		})
+		t, err = transproxy.NewIPTables(redirects)
 		if err != nil {
 			return fmt.Errorf("initialize iptables: %v", err)
 		}
@@ -374,43 +358,81 @@ func useDNSProxy() bool {
 	return true
 }
 
-func toPort(addr string) int {
-	array := strings.Split(addr, ":")
-	if len(array) != 2 {
-		log.Printf("alert: Invalid address, no port: %s", addr)
+func redirectConfigFromFlags() (*transproxy.IPTablesConfig, error) {
+	if *explicitProxyOnly || *disableIPTables {
+		return nil, nil
 	}
-
-	i, err := strconv.Atoi(array[1])
+	tcpDPorts, err := parseTCPDestPorts(*tcpProxyDestPorts)
 	if err != nil {
-		log.Printf("alert: Invalid address, the port isn't number: %s", addr)
+		return nil, fmt.Errorf("-tcp-proxy-dports: %v", err)
 	}
-
-	if i > 65535 || i < 0 {
-		log.Printf("alert: Invalid address, the port must be an integer value in the range 0-65535: %s", addr)
+	dnsEnabled := useDNSProxy()
+	c := &transproxy.IPTablesConfig{
+		DNSUDPEnabled:           dnsEnabled && *dnsEnableUDP,
+		DNSTCPEnabled:           dnsEnabled && *dnsEnableTCP,
+		DNSInterceptDestination: *dnsInterceptDestination,
+		TCPDPorts:               tcpDPorts,
 	}
-
-	return i
+	redirectDNS := c.DNSUDPEnabled || c.DNSTCPEnabled
+	if redirectDNS && !*dnsOverTCPDisabled && !*dnsOverHTTPSEnabled {
+		c.PublicDNS = *publicDNS
+	}
+	for _, entry := range []struct {
+		flag    string
+		addr    string
+		port    *int
+		enabled bool
+	}{
+		{"-http-proxy-listen", *httpProxyListenAddress, &c.HTTPToPort, true},
+		{"-https-proxy-listen", *httpsProxyListenAddress, &c.HTTPSToPort, true},
+		{"-tcp-proxy-listen", *tcpProxyListenAddress, &c.TCPToPort, len(c.TCPDPorts) > 0 || c.PublicDNS != ""},
+		{"-dns-proxy-listen", *dnsProxyListenAddress, &c.DNSToPort, redirectDNS},
+	} {
+		if !entry.enabled {
+			continue
+		}
+		port, err := parseRedirectListenPort(entry.addr)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %v", entry.flag, err)
+		}
+		*entry.port = port
+	}
+	return c, nil
 }
 
-func toPorts(ports string) []int {
-	array := strings.Split(ports, ",")
-
-	var p []int
-
-	for _, v := range array {
-		i, err := strconv.Atoi(v)
-		if err != nil {
-			log.Printf("alert: Invalid port, It's not number: %s", ports)
-		}
-
-		if i > 65535 || i < 0 {
-			log.Printf("alert: Invalid port, It must be an integer value in the range 0-65535: %s", ports)
-		}
-
-		p = append(p, i)
+func parseRedirectListenPort(addr string) (int, error) {
+	_, value, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, err
 	}
+	port, err := parseRedirectPort(value)
+	if err != nil {
+		return 0, fmt.Errorf("address %q: %v", addr, err)
+	}
+	return port, nil
+}
 
-	return p
+func parseTCPDestPorts(value string) ([]int, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var ports []int
+	for _, part := range strings.Split(value, ",") {
+		port, err := parseRedirectPort(strings.TrimSpace(part))
+		if err != nil {
+			return nil, err
+		}
+		ports = append(ports, port)
+	}
+	return ports, nil
+}
+
+func parseRedirectPort(value string) (int, error) {
+	port, err := strconv.ParseUint(value, 10, 16)
+	if err != nil || port == 0 {
+		return 0, fmt.Errorf("expected a numeric port in 1-65535, got %q", value)
+	}
+	return int(port), nil
 }
 
 func parseNoProxy(noProxy string) transproxy.NoProxy {
