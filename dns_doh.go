@@ -1,11 +1,13 @@
 package transproxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,7 +22,7 @@ type dnsHTTPUpstream struct {
 	client   *http.Client
 }
 
-func newDNSHTTPUpstream(endpoint string, timeout time.Duration) (*dnsHTTPUpstream, error) {
+func newDNSHTTPUpstream(endpoint string, timeout time.Duration, forwarding *dnsForwarding) (*dnsHTTPUpstream, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("invalid endpoint URL")
@@ -28,10 +30,24 @@ func newDNSHTTPUpstream(endpoint string, timeout time.Duration) (*dnsHTTPUpstrea
 	if (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
 		return nil, fmt.Errorf("expected an HTTP(S) URL with a host")
 	}
-	return &dnsHTTPUpstream{endpoint: u, client: &http.Client{Timeout: timeout}}, nil
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return forwarding.dial(network, addr, timeout)
+		},
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &dnsHTTPUpstream{endpoint: u, client: &http.Client{Timeout: timeout, Transport: transport}}, nil
 }
 
-func (u *dnsHTTPUpstream) serve(w *dnsObservation, req *dns.Msg) {
+func (u *dnsHTTPUpstream) serve(ctx context.Context, w *dnsObservation, req *dns.Msg) {
 	w.upstream, w.upstreamTransport = u.endpoint.Host, u.endpoint.Scheme
 	q := req.Question[0]
 	if req.Opcode != dns.OpcodeQuery || q.Qclass != dns.ClassINET {
@@ -40,9 +56,9 @@ func (u *dnsHTTPUpstream) serve(w *dnsObservation, req *dns.Msg) {
 		return
 	}
 
-	body, err := u.query(q)
+	body, err := u.query(ctx, q)
 	if err != nil {
-		w.failure, w.upstreamError = upstreamFailure(err), err
+		w.failure, w.upstreamError = upstreamFailure(ctx, err), err
 		dns.HandleFailed(w, req)
 		return
 	}
@@ -55,7 +71,7 @@ func (u *dnsHTTPUpstream) serve(w *dnsObservation, req *dns.Msg) {
 	w.WriteMsg(resp)
 }
 
-func (u *dnsHTTPUpstream) query(q dns.Question) ([]byte, error) {
+func (u *dnsHTTPUpstream) query(ctx context.Context, q dns.Question) ([]byte, error) {
 	endpoint := *u.endpoint
 	params := endpoint.Query()
 	qtype := strconv.Itoa(int(q.Qtype))
@@ -72,7 +88,11 @@ func (u *dnsHTTPUpstream) query(q dns.Question) ([]byte, error) {
 	params.Set("random_padding", pad.String())
 	endpoint.RawQuery = params.Encode()
 
-	resp, err := u.client.Get(endpoint.String())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := u.client.Do(req)
 	if e, ok := err.(*url.Error); ok {
 		err = e.Err
 	}

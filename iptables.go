@@ -184,10 +184,22 @@ func (t *IPTables) ruleExists(rule []string) (bool, error) {
 }
 
 func (t *IPTables) Stop() error {
+	return t.StopWithFDRecovery(nil)
+}
+
+// StopWithFDRecovery calls recoverFDs once before retrying a deletion that failed to acquire descriptors.
+func (t *IPTables) StopWithFDRecovery(recoverFDs func()) error {
 	var failures []string
 	for i := len(t.applied) - 1; i >= 0; i-- {
 		rule := t.applied[i]
-		if err := t.iptables.Delete(rule[0], rule[1], rule[2:]...); err != nil {
+		err := t.iptables.Delete(rule[0], rule[1], rule[2:]...)
+		if errno := fileLimitErrno(err); errno != "" && recoverFDs != nil {
+			log.Printf("warn: event=fd_cleanup_fallback errno=%s error=%q", errno, err)
+			recoverFDs()
+			recoverFDs = nil
+			err = t.iptables.Delete(rule[0], rule[1], rule[2:]...)
+		}
+		if err != nil {
 			failures = append(failures, fmt.Sprintf("delete %s: %v", formatRule(rule), err))
 		} else {
 			t.applied = append(t.applied[:i], t.applied[i+1:]...)

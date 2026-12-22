@@ -24,7 +24,8 @@ func TestDoHNegativeAndUnmatchedResponses(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
-			upstream, err := newDNSHTTPUpstream(server.URL, testDNSDeadline)
+			proxy := NewDNSProxy(DNSProxyConfig{})
+			upstream, err := newDNSHTTPUpstream(server.URL, testDNSDeadline, proxy.forwarding)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -32,7 +33,7 @@ func TestDoHNegativeAndUnmatchedResponses(t *testing.T) {
 			defer restore()
 			req := testDNSQuery(1001, "resolver.test.")
 			w := &capturedDNSReply{}
-			NewDNSProxy(DNSProxyConfig{}).handle(w, req, upstream)
+			proxy.handle(proxy.forwarding, w, req, upstream)
 			if w.msg == nil || !w.msg.Response || w.msg.Id != req.Id || w.msg.Rcode != tc.rcode {
 				t.Fatalf("unexpected DoH reply: %v", w.msg)
 			}
@@ -53,7 +54,8 @@ func TestDoHTimeoutCancelsResponseBody(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	upstream, err := newDNSHTTPUpstream(server.URL, 200*time.Millisecond)
+	proxy := NewDNSProxy(DNSProxyConfig{})
+	upstream, err := newDNSHTTPUpstream(server.URL, 200*time.Millisecond, proxy.forwarding)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +63,7 @@ func TestDoHTimeoutCancelsResponseBody(t *testing.T) {
 	output, restore := captureDNSLog()
 	defer restore()
 	w := &capturedDNSReply{}
-	NewDNSProxy(DNSProxyConfig{}).handle(w, testDNSQuery(1001, "resolver.test."), upstream)
+	proxy.handle(proxy.forwarding, w, testDNSQuery(1001, "resolver.test."), upstream)
 	if w.msg == nil || !w.msg.Response || w.msg.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("expected SERVFAIL, got %v", w.msg)
 	}

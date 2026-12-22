@@ -1,6 +1,7 @@
 package transproxy
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -54,7 +55,10 @@ func (o *dnsObservation) WriteMsg(resp *dns.Msg) error {
 	return o.writeError
 }
 
-func upstreamFailure(err error) string {
+func upstreamFailure(ctx context.Context, err error) string {
+	if ctx.Err() == context.Canceled {
+		return "proxy_stopping"
+	}
 	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 		return "upstream_timeout"
 	}
@@ -98,7 +102,7 @@ func (o *dnsObservation) logResponse() {
 	result := o.result()
 	level := "warn"
 	switch result {
-	case "ok", "empty_answer", "nxdomain", "truncated":
+	case "ok", "empty_answer", "nxdomain", "truncated", "proxy_stopping":
 		level = "info"
 	}
 

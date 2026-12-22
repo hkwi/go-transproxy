@@ -2,8 +2,10 @@ package transproxy
 
 import (
 	"errors"
+	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -66,6 +68,7 @@ func TestIPTablesValidatesDNSInterceptDestination(t *testing.T) {
 type fakeIPTables struct {
 	rules, inserted, deleted                 []string
 	failOnExists, failOnInsert, failOnDelete string
+	deleteError                              func(string) error
 }
 
 func (f *fakeIPTables) Exists(table, chain string, args ...string) (bool, error) {
@@ -96,6 +99,11 @@ func (f *fakeIPTables) Insert(table, chain string, pos int, args ...string) erro
 
 func (f *fakeIPTables) Delete(table, chain string, args ...string) error {
 	key := strings.Join(append([]string{table, chain}, args...), " ")
+	if f.deleteError != nil {
+		if err := f.deleteError(key); err != nil {
+			return err
+		}
+	}
 	if key == f.failOnDelete {
 		return errors.New("test delete failure")
 	}
@@ -251,10 +259,60 @@ func TestIPTablesStopAttemptsRemainingRulesAfterLockFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	backend.failOnDelete = secondKey
-	if err := tables.Stop(); err == nil || !strings.Contains(err.Error(), "test delete failure") {
+	if err := tables.StopWithFDRecovery(func() {
+		t.Error("non-FD deletion error released the FD reserve")
+	}); err == nil || !strings.Contains(err.Error(), "test delete failure") {
 		t.Fatalf("expected a reported deletion failure, got %v", err)
 	}
 	if !reflect.DeepEqual(backend.deleted, []string{firstKey}) || !reflect.DeepEqual(backend.rules, []string{secondKey}) {
 		t.Fatalf("expected remaining deletions to run: deleted=%v, remaining=%v", backend.deleted, backend.rules)
+	}
+}
+
+func TestIPTablesStopRecoversOnceFromFDPressure(t *testing.T) {
+	first := redirect(PREROUTING, "tcp", 3129, "--dport", "80")
+	second := redirect(PREROUTING, "tcp", 3130, "--dport", "443")
+	third := redirect(PREROUTING, "udp", 3131, "--dport", "53")
+	a, b, c := strings.Join(first, " "), strings.Join(second, " "), strings.Join(third, " ")
+	for _, tc := range []struct {
+		name       string
+		errno      syscall.Errno
+		persistent bool
+	}{
+		{"recovers", syscall.EMFILE, false},
+		{"continues after retry fails", syscall.ENFILE, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeIPTables{}
+			tables := &IPTables{iptables: backend, rules: [][]string{first, second, third}}
+			if err := tables.Start(); err != nil {
+				t.Fatal(err)
+			}
+			var attempts []string
+			released := false
+			backend.deleteError = func(rule string) error {
+				attempts = append(attempts, rule)
+				if rule == b && (!released || tc.persistent) {
+					return &os.SyscallError{Syscall: "pipe2", Err: tc.errno}
+				}
+				return nil
+			}
+			err := tables.StopWithFDRecovery(func() {
+				if released || !reflect.DeepEqual(attempts, []string{c, b}) {
+					t.Errorf("unexpected FD recovery at %v (already released: %t)", attempts, released)
+				}
+				released = true
+			})
+			if !released || !reflect.DeepEqual(attempts, []string{c, b, b, a}) {
+				t.Fatalf("unexpected deletion attempts: %v (released: %t)", attempts, released)
+			}
+			if tc.persistent {
+				if err == nil || !strings.Contains(err.Error(), "pipe2") || !reflect.DeepEqual(backend.rules, []string{b}) {
+					t.Fatalf("unexpected remaining rules or error: %v, %v", backend.rules, err)
+				}
+			} else if err != nil || len(backend.rules) != 0 {
+				t.Fatalf("unexpected remaining rules or error: %v, %v", backend.rules, err)
+			}
+		})
 	}
 }

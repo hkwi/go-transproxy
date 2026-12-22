@@ -122,13 +122,13 @@ func TestDNSLogDistinguishesUpstreamFailures(t *testing.T) {
 			output, restore := captureDNSLog()
 			defer restore()
 			if tc.result == "upstream_timeout" {
-				proxy.udpClient.Timeout = 100 * time.Millisecond
+				proxy.upstreamTimeout = 100 * time.Millisecond
 			} else {
-				proxy.udpClient.Timeout = testDNSDeadline
+				proxy.upstreamTimeout = testDNSDeadline
 			}
 			req := testDNSQuery(1001, tc.name)
 			w := &capturedDNSReply{}
-			proxy.handle(w, req, nil)
+			proxy.handle(proxy.forwarding, w, req, nil)
 			if w.msg == nil || w.msg.Id != 1001 || w.msg.Rcode != dns.RcodeServerFailure {
 				t.Fatalf("expected SERVFAIL for original transaction, got %v", w.msg)
 			}
@@ -143,14 +143,14 @@ func TestDNSResponseLogDoHFailure(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
-	upstream, err := newDNSHTTPUpstream(server.URL, testDNSDeadline)
+	proxy := NewDNSProxy(DNSProxyConfig{})
+	upstream, err := newDNSHTTPUpstream(server.URL, testDNSDeadline, proxy.forwarding)
 	if err != nil {
 		t.Fatal(err)
 	}
 	output, restore := captureDNSLog()
 	defer restore()
-	proxy := NewDNSProxy(DNSProxyConfig{})
-	proxy.handle(&capturedDNSReply{}, testDNSQuery(1001, "doh.test."), upstream)
+	proxy.handle(proxy.forwarding, &capturedDNSReply{}, testDNSQuery(1001, "doh.test."), upstream)
 	checkDNSLog(t, output, "warn", "result=upstream_error", "rcode=SERVFAIL",
 		`upstream="`+upstream.endpoint.Host+`"`, `upstreamTransport="http"`, `upstreamError="DoH HTTP status 503"`)
 }

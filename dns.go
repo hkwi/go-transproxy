@@ -16,9 +16,10 @@ const dnsUpstreamTimeout = 10 * time.Second
 
 type DNSProxy struct {
 	DNSProxyConfig
-	listeners []*dnsListener
-	udpClient *dns.Client
-	tcpClient *dns.Client
+	listeners       []*dnsListener
+	forwarding      *dnsForwarding
+	upstreamTimeout time.Duration
+	doh             *dnsHTTPUpstream
 }
 
 type dnsListener struct {
@@ -47,9 +48,7 @@ func NewDNSProxy(c DNSProxyConfig) *DNSProxy {
 	c.PrivateDNS = withDNSPort(c.PrivateDNS)
 
 	return &DNSProxy{
-		DNSProxyConfig: c,
-		udpClient:      &dns.Client{Net: "udp", Timeout: dnsUpstreamTimeout},
-		tcpClient:      &dns.Client{Net: "tcp", Timeout: dnsUpstreamTimeout},
+		DNSProxyConfig: c, forwarding: newDNSForwarding(), upstreamTimeout: dnsUpstreamTimeout,
 	}
 }
 
@@ -70,11 +69,15 @@ func (s *DNSProxy) Start() error {
 	if len(s.listeners) != 0 {
 		return fmt.Errorf("DNS proxy already started")
 	}
+	if s.forwarding == nil || s.forwarding.ctx.Err() != nil {
+		s.forwarding = newDNSForwarding()
+	}
+	forwarding := s.forwarding
 
 	var doh *dnsHTTPUpstream
 	if s.DNSOverHTTPSEnabled {
 		var err error
-		doh, err = newDNSHTTPUpstream(s.Endpoint, dnsUpstreamTimeout)
+		doh, err = newDNSHTTPUpstream(s.Endpoint, s.upstreamTimeout, forwarding)
 		if err != nil {
 			return fmt.Errorf("initialize DNS-over-HTTPS: %v", err)
 		}
@@ -88,8 +91,9 @@ func (s *DNSProxy) Start() error {
 		return fmt.Errorf("DNS proxy requires an upstream")
 	}
 
+	s.doh = doh
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		s.handle(w, req, doh)
+		s.handle(forwarding, w, req, doh)
 	})
 	for _, transport := range []struct {
 		name    string
@@ -232,13 +236,18 @@ func (r dnsUDPReader) ReadUDP(conn *net.UDPConn, timeout time.Duration) ([]byte,
 	return msg, session, err
 }
 
-func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstream) {
+func (s *DNSProxy) handle(f *dnsForwarding, w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstream) {
 	if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
 		w = newDNSUDPResponseWriter(w, req)
 	}
 	observation := newDNSObservation(w, req)
 	defer observation.logResponse()
 
+	if f.ctx.Err() != nil {
+		observation.failure = "proxy_stopping"
+		dns.HandleFailed(observation, req)
+		return
+	}
 	if len(req.Question) == 0 {
 		observation.failure = "no_question"
 		dns.HandleFailed(observation, req)
@@ -264,15 +273,15 @@ func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstre
 			dns.HandleFailed(observation, req)
 			return
 		}
-		client := s.udpClient
+		network := "udp"
 		if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
-			client = s.tcpClient
+			network = "tcp"
 		}
-		forwardDNS(observation, req, client, s.PrivateDNS)
+		s.forwardDNS(f, observation, req, network, s.PrivateDNS)
 	} else if doh != nil {
-		doh.serve(observation, req)
+		doh.serve(f.ctx, observation, req)
 	} else {
-		forwardDNS(observation, req, s.tcpClient, s.PublicDNS)
+		s.forwardDNS(f, observation, req, "tcp", s.PublicDNS)
 	}
 }
 
@@ -316,14 +325,14 @@ func (s *DNSProxy) usePrivateDNS(name string, hasPublicUpstream bool) bool {
 	return !hasPublicUpstream || matchesNoProxyDomain(s.NoProxyDomains, name)
 }
 
-func forwardDNS(w *dnsObservation, req *dns.Msg, client *dns.Client, upstream string) {
-	w.upstream, w.upstreamTransport = upstream, client.Net
-	resp, _, err := client.Exchange(req, upstream)
+func (s *DNSProxy) forwardDNS(f *dnsForwarding, w *dnsObservation, req *dns.Msg, network, upstream string) {
+	w.upstream, w.upstreamTransport = upstream, network
+	resp, err := f.exchange(req, network, upstream, s.upstreamTimeout)
 	if resp != nil {
 		w.upstreamID = dnsID(resp.Id)
 	}
 	if err != nil {
-		w.failure = upstreamFailure(err)
+		w.failure = upstreamFailure(f.ctx, err)
 		if resp != nil && resp.Id != req.Id {
 			w.failure = "upstream_id_mismatch"
 		}
@@ -332,6 +341,16 @@ func forwardDNS(w *dnsObservation, req *dns.Msg, client *dns.Client, upstream st
 		return
 	}
 	w.WriteMsg(resp)
+}
+
+// StopForwarding prevents new upstream DNS dials without closing the DNS listeners.
+func (s *DNSProxy) StopForwarding() {
+	if s.forwarding != nil {
+		s.forwarding.stop()
+	}
+	if s.doh != nil {
+		s.doh.client.CloseIdleConnections()
+	}
 }
 
 func (s *DNSProxy) Stop() {
@@ -346,4 +365,6 @@ func (s *DNSProxy) Stop() {
 		}
 	}
 	s.listeners = nil
+	s.StopForwarding()
+	s.doh = nil
 }

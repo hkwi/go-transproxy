@@ -22,6 +22,8 @@ func fileLimitErrno(err error) string {
 			err = e.Err
 		case *os.SyscallError:
 			err = e.Err
+		case *os.PathError:
+			err = e.Err
 		case interface{ Unwrap() error }:
 			err = e.Unwrap()
 		default:

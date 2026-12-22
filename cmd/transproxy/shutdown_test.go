@@ -75,12 +75,11 @@ func TestShutdownRemovesRedirectsBeforeClosingListeners(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var order []string
 			err := shutdownProxies(
-				func() { order = append(order, "stop-accepting") },
 				func() error { order = append(order, "iptables"); return tc.err },
 				func() { order = append(order, "listeners") },
 				func() { order = append(order, "dns") },
 			)
-			if got := strings.Join(order, ","); got != "stop-accepting,iptables,listeners,dns" {
+			if got := strings.Join(order, ","); got != "iptables,listeners,dns" {
 				t.Fatalf("shutdown order = %s", got)
 			}
 			if (tc.err == nil && err != nil) || (tc.err != nil && (err == nil || !strings.Contains(err.Error(), tc.err.Error()))) {
