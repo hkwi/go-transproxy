@@ -5,12 +5,13 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	secop "github.com/fardog/secureoperator"
 	"github.com/miekg/dns"
 )
 
@@ -137,18 +138,19 @@ func TestDNSLogDistinguishesUpstreamFailures(t *testing.T) {
 	}
 }
 
-type failingTestDoH struct{}
-
-func (failingTestDoH) Query(secop.DNSQuestion) (*secop.DNSResponse, error) {
-	return nil, errors.New("test DoH failure")
-}
-
 func TestDNSResponseLogDoHFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	upstream, err := newDNSHTTPUpstream(server.URL, testDNSDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
 	output, restore := captureDNSLog()
 	defer restore()
 	proxy := NewDNSProxy(DNSProxyConfig{})
-	proxy.handle(&capturedDNSReply{}, testDNSQuery(1001, "doh.test."),
-		&dnsHTTPUpstream{host: "resolver.test", provider: failingTestDoH{}})
+	proxy.handle(&capturedDNSReply{}, testDNSQuery(1001, "doh.test."), upstream)
 	checkDNSLog(t, output, "warn", "result=upstream_error", "rcode=SERVFAIL",
-		`upstream="resolver.test"`, `upstreamTransport="https"`)
+		`upstream="`+upstream.endpoint.Host+`"`, `upstreamTransport="http"`, `upstreamError="DoH HTTP status 503"`)
 }

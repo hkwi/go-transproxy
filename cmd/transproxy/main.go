@@ -104,7 +104,6 @@ func main() {
 	}
 	fs.Parse(os.Args[1:])
 
-	// seed the global random number generator, used in secureoperator
 	rand.Seed(time.Now().UTC().UnixNano())
 
 	// setup logger

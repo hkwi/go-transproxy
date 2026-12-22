@@ -6,13 +6,13 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/url"
 	"sync"
 	"time"
 
-	secop "github.com/fardog/secureoperator"
 	"github.com/miekg/dns"
 )
+
+const dnsUpstreamTimeout = 10 * time.Second
 
 type DNSProxy struct {
 	DNSProxyConfig
@@ -48,8 +48,8 @@ func NewDNSProxy(c DNSProxyConfig) *DNSProxy {
 
 	return &DNSProxy{
 		DNSProxyConfig: c,
-		udpClient:      &dns.Client{Net: "udp", Timeout: 10 * time.Second},
-		tcpClient:      &dns.Client{Net: "tcp", Timeout: 10 * time.Second},
+		udpClient:      &dns.Client{Net: "udp", Timeout: dnsUpstreamTimeout},
+		tcpClient:      &dns.Client{Net: "tcp", Timeout: dnsUpstreamTimeout},
 	}
 }
 
@@ -73,15 +73,11 @@ func (s *DNSProxy) Start() error {
 
 	var doh *dnsHTTPUpstream
 	if s.DNSOverHTTPSEnabled {
-		endpoint, err := url.Parse(s.Endpoint)
-		if err != nil {
-			return fmt.Errorf("invalid DNS-over-HTTPS endpoint URL")
-		}
-		provider, err := secop.NewGDNSProvider(s.Endpoint, &secop.GDNSOptions{Pad: true})
+		var err error
+		doh, err = newDNSHTTPUpstream(s.Endpoint, dnsUpstreamTimeout)
 		if err != nil {
 			return fmt.Errorf("initialize DNS-over-HTTPS: %v", err)
 		}
-		doh = &dnsHTTPUpstream{host: endpoint.Host, provider: provider}
 		log.Printf("info: Using DNS-over-HTTPS category='DNS-Proxy'")
 	} else if s.PublicDNS != "" {
 		log.Printf("info: Using public DNS %s category='DNS-Proxy'", s.PublicDNS)
@@ -310,30 +306,6 @@ func (w dnsUDPResponseWriter) WriteMsg(msg *dns.Msg) error {
 		}
 	}
 	return w.ResponseWriter.WriteMsg(msg)
-}
-
-type dnsHTTPUpstream struct {
-	host     string
-	provider secop.Provider
-}
-
-func (u *dnsHTTPUpstream) serve(w *dnsObservation, req *dns.Msg) {
-	w.upstream, w.upstreamTransport = u.host, "https"
-	provider := observedDoHProvider{Provider: u.provider, observation: w}
-	secop.NewHandler(provider, &secop.HandlerOptions{}).Handle(w, req)
-}
-
-type observedDoHProvider struct {
-	secop.Provider
-	observation *dnsObservation
-}
-
-func (p observedDoHProvider) Query(q secop.DNSQuestion) (*secop.DNSResponse, error) {
-	resp, err := p.Provider.Query(q)
-	if err != nil {
-		p.observation.failure = upstreamFailure(err)
-	}
-	return resp, err
 }
 
 func (s *DNSProxy) usePrivateDNS(name string, hasPublicUpstream bool) bool {

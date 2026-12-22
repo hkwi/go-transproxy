@@ -3,7 +3,6 @@ module github.com/wadahiro/go-transproxy
 go 1.12
 
 require (
-	github.com/Sirupsen/logrus v0.0.0-20170713114250-a3f95b5c4235
 	github.com/comail/colog v0.0.0-20160416085026-fba8e7b1f46c
 	github.com/coreos/go-iptables v0.5.0
 	github.com/cybozu-go/cmd v1.5.0
@@ -11,7 +10,6 @@ require (
 	github.com/cybozu-go/netutil v1.1.0
 	github.com/cybozu-go/transocks v1.0.0
 	github.com/elazarl/goproxy v0.0.0-20170413182129-aacba83f36a5
-	github.com/fardog/secureoperator v2.1.0+incompatible
 	github.com/inconshreveable/go-vhost v0.0.0-20160627193104-06d84117953b
 	github.com/miekg/dns v1.1.27
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
