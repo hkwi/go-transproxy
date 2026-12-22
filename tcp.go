@@ -16,6 +16,7 @@ type TCPProxy struct {
 }
 
 type TCPProxyConfig struct {
+	Listeners     *ListenerGroup
 	ListenAddress string
 	NoProxy       NoProxy
 }
@@ -45,15 +46,14 @@ func (s TCPProxy) Start() error {
 
 	npdialer := proxy.Direct
 
-	log.Printf("info: Start listener on %s category='TCP-Proxy'", s.ListenAddress)
-
-	go func() {
-		ListenTCP(s.ListenAddress, func(tc *TCPConn) {
+	return s.Listeners.start(s.ListenAddress, "TCP-Proxy", func(l *TCPListener) error {
+		return serveTCP(l, func(tc *TCPConn) {
 			// access logging
 			host, _, _ := net.SplitHostPort(tc.RemoteAddr().String())
 			log.Printf("info: category='TCP-Proxy' remoteAddr='%s' method=CONNECT host='%s'", host, tc.OrigAddr)
 
 			var destConn net.Conn
+			var err error
 			// TODO Convert OrigAddr to domain and check useProxy with domain too?
 			if useProxy(s.NoProxy, strings.Split(tc.OrigAddr, ":")[0]) {
 
@@ -69,7 +69,5 @@ func (s TCPProxy) Start() error {
 
 			Pipe(tc, destConn)
 		})
-	}()
-
-	return nil
+	})
 }

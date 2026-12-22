@@ -140,8 +140,8 @@ func main() {
 
 	if *explicitProxyOnly {
 		startExplicitProxyOnly(level, exporter)
-	} else {
-		startAllProxy(level, exporter)
+	} else if err := startAllProxy(level, exporter); err != nil {
+		log.Fatalf("alert: Proxy stopped: %v", err)
 	}
 }
 
@@ -180,17 +180,20 @@ func normalizeProxyEnvironment() error {
 	return nil
 }
 
-func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
+func startAllProxy(level colog.Level, exporter *transproxy.Exporter) error {
+	listeners := transproxy.NewListenerGroup()
+	defer listeners.Close()
 	np := parseNoProxy(os.Getenv("no_proxy"))
 	// start servers
 	tcpProxy := transproxy.NewTCPProxy(
 		transproxy.TCPProxyConfig{
+			Listeners:     listeners,
 			ListenAddress: *tcpProxyListenAddress,
 			NoProxy:       np,
 		},
 	)
 	if err := tcpProxy.Start(); err != nil {
-		log.Fatalf("alert: %s", err.Error())
+		return err
 	}
 
 	dnsProxy := transproxy.NewDNSProxy(
@@ -207,11 +210,13 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 		},
 	)
 	if err := dnsProxy.Start(); err != nil {
-		log.Fatalf("alert: %v", err)
+		return err
 	}
+	defer dnsProxy.Stop()
 
 	httpProxy := transproxy.NewHTTPProxy(
 		transproxy.HTTPProxyConfig{
+			Listeners:     listeners,
 			ListenAddress: *httpProxyListenAddress,
 			NoProxy:       np,
 			Verbose:       level == colog.LDebug,
@@ -219,18 +224,19 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 		exporter,
 	)
 	if err := httpProxy.Start(); err != nil {
-		log.Fatalf("alert: %s", err.Error())
+		return err
 	}
 
 	httpsProxy := transproxy.NewHTTPSProxy(
 		transproxy.HTTPSProxyConfig{
+			Listeners:     listeners,
 			ListenAddress: *httpsProxyListenAddress,
 			NoProxy:       np,
 		},
 		exporter,
 	)
 	if err := httpsProxy.Start(); err != nil {
-		log.Fatalf("alert: %s", err.Error())
+		return err
 	}
 
 	startExplicitProxy()
@@ -245,14 +251,22 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
 
 	var t *transproxy.IPTables
+	var releaseCleanupFDs func()
 	if !*disableIPTables {
+		var err error
+		releaseCleanupFDs, err = reserveIPTablesCleanupFDs()
+		if err != nil {
+			return fmt.Errorf("reserve file descriptors for iptables cleanup: %v", err)
+		}
+		defer releaseCleanupFDs()
+
 		outgoingPublicDNS := dnsProxy.PublicDNS
 		if *dnsOverTCPDisabled || dnsProxy.DNSOverHTTPSEnabled {
 			outgoingPublicDNS = ""
 		}
-		var err error
 		t, err = transproxy.NewIPTables(&transproxy.IPTablesConfig{
 			DNSToPort:               dnsToPort,
 			DNSUDPEnabled:           dnsProxy.Enabled && dnsProxy.EnableUDP,
@@ -265,10 +279,10 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 			PublicDNS:               outgoingPublicDNS,
 		})
 		if err != nil {
-			log.Fatalf("alert: Initialize iptables: %v", err)
+			return fmt.Errorf("initialize iptables: %v", err)
 		}
 		if err := t.Start(); err != nil {
-			log.Fatalf("alert: Install iptables rules: %v", err)
+			return fmt.Errorf("install iptables rules: %v", err)
 		}
 		log.Printf(`info: iptables rules inserted as follows.
 ---
@@ -276,19 +290,68 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 ---`, t.Show())
 	}
 
-	<-sig
-	log.Printf("info: Proxy servers stopping.")
-
-	if t != nil {
-		if err := t.Stop(); err != nil {
-			log.Printf("error: Remove iptables rules: %v", err)
-		} else {
+	return waitForProxyShutdown(sig, listeners.Failures(), func() error {
+		listeners.Close()
+		dnsProxy.Stop()
+		if t != nil {
+			releaseCleanupFDs()
+			if err := stopIPTables(t.Stop, 5*time.Second); err != nil {
+				return fmt.Errorf("remove iptables rules: %v", err)
+			}
 			log.Printf("info: iptables rules deleted.")
 		}
-	}
-	dnsProxy.Stop()
+		return nil
+	})
+}
 
-	log.Printf("info: go-transproxy exited.")
+func waitForProxyShutdown(sig <-chan os.Signal, failures <-chan error, shutdown func() error) error {
+	var failure error
+	select {
+	case <-sig:
+	case failure = <-failures:
+		log.Printf("error: %v", failure)
+	}
+	log.Printf("info: Proxy servers stopping.")
+	if err := shutdown(); err != nil {
+		if failure != nil {
+			return fmt.Errorf("%v; shutdown: %v", failure, err)
+		}
+		return err
+	}
+	return failure
+}
+
+func reserveIPTablesCleanupFDs() (func(), error) {
+	const reserveSize = 8
+	var files []*os.File
+	release := func() {
+		for _, file := range files {
+			file.Close()
+		}
+		files = nil
+	}
+	for i := 0; i < reserveSize; i++ {
+		file, err := os.Open(os.DevNull)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	return release, nil
+}
+
+func stopIPTables(stop func() error, limit time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- stop() }()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("cleanup timed out after %s; iptables rules may remain", limit)
+	}
 }
 
 func startExplicitProxy() {

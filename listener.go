@@ -1,0 +1,190 @@
+package transproxy
+
+import (
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/cybozu-go/transocks"
+)
+
+const (
+	acceptRetryDelay = 25 * time.Millisecond
+	acceptMaxRetries = 5
+)
+
+type TCPListener struct {
+	net.Listener
+}
+
+type TCPConn struct {
+	*net.TCPConn
+	OrigAddr string
+}
+
+func NewTCPListener(listenAddress string) (*TCPListener, error) {
+	l, err := net.Listen("tcp", listenAddress)
+	if err != nil {
+		return nil, err
+	}
+	return &TCPListener{Listener: l}, nil
+}
+
+func (l *TCPListener) Accept() (net.Conn, error) {
+	return acceptWithRecovery(l.Addr(), l.accept, time.Sleep)
+}
+
+type originalDstError struct{ err error }
+
+func (e originalDstError) Error() string {
+	return fmt.Sprintf("GetOriginalDST failed: %v", e.err)
+}
+
+func (l *TCPListener) accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	tc, ok := conn.(*net.TCPConn)
+	if !ok {
+		conn.Close()
+		return nil, fmt.Errorf("accepted non-TCP connection")
+	}
+
+	orig, err := transocks.GetOriginalDST(tc)
+	if err != nil {
+		tc.Close()
+		return nil, originalDstError{err}
+	}
+
+	log.Printf("debug: OriginalDST: %s localAddr='%s' remoteAddr='%s'", orig, tc.LocalAddr(), tc.RemoteAddr())
+	return &TCPConn{TCPConn: tc, OrigAddr: orig.String()}, nil
+}
+
+func acceptWithRecovery(addr net.Addr, accept func() (net.Conn, error), wait func(time.Duration)) (net.Conn, error) {
+	retries := 0
+	for {
+		conn, err := accept()
+		if err == nil {
+			if retries != 0 {
+				log.Printf("info: Accept recovered on %s after %d retries", addr, retries)
+			}
+			return conn, nil
+		}
+
+		cause := err
+		setup, setupFailed := err.(originalDstError)
+		if setupFailed {
+			cause = setup.err
+		}
+		if syscallErr, ok := cause.(*os.SyscallError); ok {
+			cause = syscallErr.Err
+		}
+		if temporary, ok := cause.(interface{ Temporary() bool }); ok && temporary.Temporary() {
+			if retries == acceptMaxRetries {
+				return nil, fmt.Errorf("accept on %s failed after %d retries: %v", addr, retries, err)
+			}
+			if retries == 0 {
+				log.Printf("warn: Temporary accept failure on %s; retrying: %v", addr, err)
+			}
+			wait(acceptRetryDelay << uint(retries))
+			retries++
+			continue
+		}
+		if setupFailed {
+			log.Printf("warn: Dropped accepted connection on %s: %v", addr, err)
+			continue
+		}
+		return nil, err
+	}
+}
+
+func ListenTCP(listenAddress string, handler func(tc *TCPConn)) {
+	l, err := NewTCPListener(listenAddress)
+	if err != nil {
+		log.Fatalf("alert: Error listening for tcp connections - %v", err)
+	}
+	defer l.Close()
+	if err := serveTCP(l, handler); err != nil {
+		log.Printf("warn: Error accepting new connection - %v", err)
+	}
+}
+
+func serveTCP(l *TCPListener, handler func(*TCPConn)) error {
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		go func(tc *TCPConn) {
+			defer tc.Close()
+			handler(tc)
+		}(conn.(*TCPConn))
+	}
+}
+
+type ListenerGroup struct {
+	mu        sync.Mutex
+	listeners []net.Listener
+	closed    bool
+	failures  chan error
+}
+
+func NewListenerGroup() *ListenerGroup {
+	return &ListenerGroup{failures: make(chan error, 1)}
+}
+
+func (g *ListenerGroup) Failures() <-chan error {
+	return g.failures
+}
+
+func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) error) error {
+	l, err := NewTCPListener(addr)
+	if err != nil {
+		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
+	}
+	if g != nil {
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			l.Close()
+			return fmt.Errorf("%s: listener group is closed", category)
+		}
+		g.listeners = append(g.listeners, l)
+		g.mu.Unlock()
+	}
+	log.Printf("info: Started listener on %s category='%s'", l.Addr(), category)
+	go func() {
+		err := serve(l)
+		l.Close()
+		failure := fmt.Errorf("%s listener on %s stopped: %v", category, l.Addr(), err)
+		if g == nil {
+			log.Printf("error: %v", failure)
+			return
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if !g.closed {
+			select {
+			case g.failures <- failure:
+			default:
+			}
+		}
+	}()
+	return nil
+}
+
+func (g *ListenerGroup) Close() {
+	g.mu.Lock()
+	g.closed = true
+	listeners := g.listeners
+	g.listeners = nil
+	g.mu.Unlock()
+	for _, l := range listeners {
+		l.Close()
+	}
+}

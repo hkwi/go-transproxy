@@ -18,6 +18,7 @@ type HTTPSProxy struct {
 }
 
 type HTTPSProxyConfig struct {
+	Listeners     *ListenerGroup
 	ListenAddress string
 	NoProxy       NoProxy
 }
@@ -46,10 +47,8 @@ func (s HTTPSProxy) Start() error {
 
 	npdialer := proxy.Direct
 
-	log.Printf("info: Start listener on %s category='HTTPS-Proxy'", s.ListenAddress)
-
-	go func() {
-		ListenTCP(s.ListenAddress, func(tc *TCPConn) {
+	return s.Listeners.start(s.ListenAddress, "HTTPS-Proxy", func(l *TCPListener) error {
+		return serveTCP(l, func(tc *TCPConn) {
 			tlsConn, err := vhost.TLS(tc)
 			if err != nil {
 				log.Printf("error: Failed handling TLS connection - %s", err.Error())
@@ -100,7 +99,5 @@ func (s HTTPSProxy) Start() error {
 
 			s.exporter.ProxyHttpsTotal.With(s.exporter.Nodename).Inc()
 		})
-	}()
-
-	return nil
+	})
 }

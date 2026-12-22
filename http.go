@@ -15,6 +15,7 @@ type HTTPProxy struct {
 }
 
 type HTTPProxyConfig struct {
+	Listeners     *ListenerGroup
 	ListenAddress string
 	NoProxy       NoProxy
 	Verbose       bool
@@ -28,11 +29,6 @@ func NewHTTPProxy(c HTTPProxyConfig, e *Exporter) *HTTPProxy {
 }
 
 func (s HTTPProxy) Start() error {
-	l, err := NewTCPListener(s.ListenAddress)
-	if err != nil {
-		log.Printf("error: Failed listening for tcp connections - %s category='HTTP-Proxy'", err.Error())
-	}
-
 	proxy := goproxy.NewProxyHttpServer()
 	proxy.Tr.Proxy = httpProxyFromRule(s.NoProxy)
 	proxy.Verbose = s.Verbose
@@ -59,11 +55,7 @@ func (s HTTPProxy) Start() error {
 		s.exporter.ProxyHttpTotal.With(s.exporter.Nodename).Inc()
 	})
 
-	log.Printf("info: Start listener on %s category='HTTP-Proxy'", s.ListenAddress)
-
-	go func() {
-		http.Serve(l, proxy)
-	}()
-
-	return nil
+	return s.Listeners.start(s.ListenAddress, "HTTP-Proxy", func(l *TCPListener) error {
+		return http.Serve(l, proxy)
+	})
 }
