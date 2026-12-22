@@ -1,45 +1,61 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
 )
 
-func TestListenerFailureRunsCleanupAndRemainsAFailure(t *testing.T) {
-	failures := make(chan error, 1)
-	failure := errors.New("listener failed")
-	failures <- failure
-	stopped := false
+func TestProxyShutdownLogsConnectionCountsBeforeCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		level   string
+	}{
+		{"signal", nil, "info:"},
+		{"listener failure", errors.New("listener failed event=test_listener_failure"), "error:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sig chan os.Signal
+			var failures chan error
+			if tc.failure == nil {
+				sig = make(chan os.Signal, 1)
+				sig <- syscall.SIGTERM
+			} else {
+				failures = make(chan error, 1)
+				failures <- tc.failure
+			}
+			var output bytes.Buffer
+			log.SetOutput(&output)
+			defer log.SetOutput(os.Stderr)
 
-	got := waitForProxyShutdown(nil, failures, func() error {
-		stopped = true
-		return nil
-	})
-	if !stopped || got != failure {
-		t.Fatalf("listener failure did not shut down with an error: stopped=%t, error=%v", stopped, got)
-	}
-}
-
-func TestSignalUsesSuccessfulShutdown(t *testing.T) {
-	sig := make(chan os.Signal, 1)
-	sig <- syscall.SIGTERM
-	stopped := false
-	got := waitForProxyShutdown(sig, nil, func() error {
-		stopped = true
-		return nil
-	})
-	if !stopped || got != nil {
-		t.Fatalf("signal did not shut down cleanly: stopped=%t, error=%v", stopped, got)
+			stopped := false
+			got := waitForProxyShutdown(sig, failures, func() (int, int) { return 2, 7 }, func() error {
+				stopped = true
+				lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+				if !strings.Contains(lines[len(lines)-1], tc.level+" Proxy servers stopping. event=proxy_shutdown activeProxyClientConnections=2 peakProxyClientConnections=7") {
+					t.Errorf("shutdown log before cleanup = %q", lines)
+				}
+				if tc.failure != nil && (len(lines) != 2 || !strings.Contains(lines[0], tc.failure.Error())) {
+					t.Errorf("expected a separate listener error before the shutdown log, got %q", lines)
+				}
+				return nil
+			})
+			if !stopped || got != tc.failure {
+				t.Fatalf("shutdown = stopped %t, error %v; want stopped, %v", stopped, got, tc.failure)
+			}
+		})
 	}
 }
 
 func TestShutdownPreservesListenerAndCleanupErrors(t *testing.T) {
 	failures := make(chan error, 1)
 	failures <- errors.New("listener failed")
-	got := waitForProxyShutdown(nil, failures, func() error {
+	got := waitForProxyShutdown(nil, failures, func() (int, int) { return 0, 0 }, func() error {
 		return errors.New("cleanup failed")
 	})
 	if got == nil || !strings.Contains(got.Error(), "listener failed") ||

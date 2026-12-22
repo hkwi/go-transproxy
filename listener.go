@@ -21,14 +21,25 @@ const (
 
 type TCPListener struct {
 	net.Listener
-	category  string
-	closing   chan struct{}
-	closeOnce sync.Once
+	category     string
+	closing      chan struct{}
+	closeOnce    sync.Once
+	proxyClients *proxyClientConnections
 }
 
 type TCPConn struct {
 	*net.TCPConn
-	OrigAddr string
+	OrigAddr     string
+	proxyClients *proxyClientConnections
+	closeOnce    sync.Once
+}
+
+func (c *TCPConn) Close() error {
+	err := c.TCPConn.Close()
+	if c.proxyClients != nil {
+		c.closeOnce.Do(c.proxyClients.closed)
+	}
+	return err
 }
 
 func NewTCPListener(listenAddress string) (*TCPListener, error) {
@@ -92,7 +103,7 @@ func (l *TCPListener) accept() (net.Conn, error) {
 	}
 
 	log.Printf("debug: OriginalDST: %s localAddr='%s' remoteAddr='%s'", orig, tc.LocalAddr(), tc.RemoteAddr())
-	return &TCPConn{TCPConn: tc, OrigAddr: orig.String()}, nil
+	return l.proxyClients.track(tc, orig.String()), nil
 }
 
 func acceptWithRecovery(addr net.Addr, category string, accept func() (net.Conn, error), now func() time.Time, wait func(time.Duration) bool) (net.Conn, error) {
@@ -199,10 +210,11 @@ func serveTCP(l *TCPListener, handler func(*TCPConn)) error {
 }
 
 type ListenerGroup struct {
-	mu        sync.Mutex
-	listeners []net.Listener
-	closed    bool
-	failures  chan error
+	mu           sync.Mutex
+	listeners    []net.Listener
+	closed       bool
+	failures     chan error
+	proxyClients proxyClientConnections
 }
 
 func NewListenerGroup() *ListenerGroup {
@@ -218,16 +230,26 @@ func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) er
 	if err != nil {
 		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
 	}
+	if g != nil {
+		l.proxyClients = &g.proxyClients
+	}
 	return g.serve(l, category, func() error { return serve(l) })
 }
 
 func (g *ListenerGroup) StartHTTP(addr, category string, handler http.Handler) error {
+	return g.startHTTP(addr, category, handler, false)
+}
+
+func (g *ListenerGroup) startHTTP(addr, category string, handler http.Handler, proxy bool) error {
 	if addr == "" {
 		addr = ":http"
 	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
+	}
+	if proxy && g != nil {
+		l = &proxyClientListener{TCPListener: l.(*net.TCPListener), clients: &g.proxyClients}
 	}
 	return g.serve(l, category, func() error { return http.Serve(l, handler) })
 }

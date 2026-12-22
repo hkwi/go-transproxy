@@ -67,7 +67,7 @@ func (s ExplicitProxy) Start() error {
 		s.proxyTransport = &http.Transport{Proxy: http.ProxyURL(u)}
 	}
 
-	return s.Listeners.StartHTTP(s.ListenAddress, s.category, http.HandlerFunc(s.handleRequest))
+	return s.Listeners.startHTTP(s.ListenAddress, s.category, http.HandlerFunc(s.handleRequest), true)
 }
 
 func (s ExplicitProxy) handleRequest(w http.ResponseWriter, r *http.Request) {

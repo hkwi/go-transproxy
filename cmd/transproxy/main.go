@@ -159,7 +159,7 @@ func runProxies(level colog.Level, exporter *transproxy.Exporter) error {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sig)
-	return waitForProxyShutdown(sig, listeners.Failures(), func() error {
+	return waitForProxyShutdown(sig, listeners.Failures(), listeners.ProxyClientConnections, func() error {
 		listeners.Close()
 		return nil
 	})
@@ -282,19 +282,24 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *
 			return t.Stop()
 		}
 	}
-	return waitForProxyShutdown(sig, listeners.Failures(), func() error {
+	return waitForProxyShutdown(sig, listeners.Failures(), listeners.ProxyClientConnections, func() error {
 		return shutdownProxies(removeRedirects, listeners.Close, dnsProxy.Stop)
 	})
 }
 
-func waitForProxyShutdown(sig <-chan os.Signal, failures <-chan error, shutdown func() error) error {
+func waitForProxyShutdown(sig <-chan os.Signal, failures <-chan error, connectionCounts func() (int, int), shutdown func() error) error {
 	var failure error
 	select {
 	case <-sig:
 	case failure = <-failures:
-		log.Printf("error: %v", failure)
 	}
-	log.Printf("info: Proxy servers stopping.")
+	active, peak := connectionCounts()
+	level := "info"
+	if failure != nil {
+		log.Printf("error: %v", failure)
+		level = "error"
+	}
+	log.Printf("%s: Proxy servers stopping. event=proxy_shutdown activeProxyClientConnections=%d peakProxyClientConnections=%d", level, active, peak)
 	if err := shutdown(); err != nil {
 		if failure != nil {
 			return fmt.Errorf("%v; shutdown: %v", failure, err)
