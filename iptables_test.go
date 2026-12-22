@@ -222,3 +222,21 @@ func TestIPTablesNewInstanceRecoversAfterFailedRollback(t *testing.T) {
 		t.Fatalf("rules after eventual shutdown = %q, want %q", backend.rules, want)
 	}
 }
+
+func TestIPTablesStopAttemptsRemainingRulesAfterLockFailure(t *testing.T) {
+	first := redirect(PREROUTING, "udp", 3131, "--dport", "53")
+	second := redirect(PREROUTING, "tcp", 3131, "--dport", "53")
+	firstKey, secondKey := strings.Join(first, " "), strings.Join(second, " ")
+	backend := &fakeIPTables{}
+	tables := &IPTables{iptables: backend, rules: [][]string{first, second}}
+	if err := tables.Start(); err != nil {
+		t.Fatal(err)
+	}
+	backend.failOnDelete = secondKey
+	if err := tables.Stop(); err == nil || !strings.Contains(err.Error(), "test delete failure") {
+		t.Fatalf("expected a reported deletion failure, got %v", err)
+	}
+	if !reflect.DeepEqual(backend.deleted, []string{firstKey}) || !reflect.DeepEqual(backend.rules, []string{secondKey}) {
+		t.Fatalf("expected remaining deletions to run: deleted=%v, remaining=%v", backend.deleted, backend.rules)
+	}
+}

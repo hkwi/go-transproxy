@@ -5,7 +5,7 @@ go 1.12
 require (
 	github.com/Sirupsen/logrus v0.0.0-20170713114250-a3f95b5c4235
 	github.com/comail/colog v0.0.0-20160416085026-fba8e7b1f46c
-	github.com/coreos/go-iptables v0.2.0
+	github.com/coreos/go-iptables v0.5.0
 	github.com/cybozu-go/cmd v1.5.0
 	github.com/cybozu-go/log v1.4.1
 	github.com/cybozu-go/netutil v1.1.0

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 func TestListenerFailureRunsCleanupAndRemainsAFailure(t *testing.T) {
@@ -49,14 +48,27 @@ func TestShutdownPreservesListenerAndCleanupErrors(t *testing.T) {
 	}
 }
 
-func TestStopIPTablesDoesNotWaitIndefinitely(t *testing.T) {
-	unblock := make(chan struct{})
-	defer close(unblock)
-	err := stopIPTables(func() error {
-		<-unblock
-		return nil
-	}, 10*time.Millisecond)
-	if err == nil || !strings.Contains(err.Error(), "cleanup timed out") {
-		t.Fatalf("expected cleanup timeout, got %v", err)
+func TestShutdownRemovesRedirectsBeforeClosingListeners(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"success", nil},
+		{"cleanup failure", errors.New("test xtables lock failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []string
+			err := shutdownProxies(
+				func() error { order = append(order, "iptables"); return tc.err },
+				func() { order = append(order, "listeners") },
+				func() { order = append(order, "dns") },
+			)
+			if got := strings.Join(order, ","); got != "iptables,listeners,dns" {
+				t.Fatalf("shutdown order = %s", got)
+			}
+			if (tc.err == nil && err != nil) || (tc.err != nil && (err == nil || !strings.Contains(err.Error(), tc.err.Error()))) {
+				t.Fatalf("cleanup error = %v, want %v", err, tc.err)
+			}
+		})
 	}
 }

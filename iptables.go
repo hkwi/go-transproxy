@@ -45,9 +45,14 @@ func NewIPTables(c *IPTablesConfig) (*IPTables, error) {
 	if err != nil {
 		return nil, err
 	}
-	backend, err := iptables.New()
+	const lockWaitSeconds = 10
+	backend, err := iptables.New(iptables.Timeout(lockWaitSeconds))
 	if err != nil {
 		return nil, err
+	}
+	major, minor, patch := backend.GetIptablesVersion()
+	if major < 1 || (major == 1 && minor < 6) {
+		return nil, fmt.Errorf("iptables %d.%d.%d: automatic rules require iptables 1.6.0 or newer for bounded xtables lock waits", major, minor, patch)
 	}
 	return &IPTables{iptables: backend, rules: rules}, nil
 }

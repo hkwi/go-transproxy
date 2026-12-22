@@ -290,17 +290,15 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) error {
 ---`, t.Show())
 	}
 
-	return waitForProxyShutdown(sig, listeners.Failures(), func() error {
-		listeners.Close()
-		dnsProxy.Stop()
-		if t != nil {
+	var removeRedirects func() error
+	if t != nil {
+		removeRedirects = func() error {
 			releaseCleanupFDs()
-			if err := stopIPTables(t.Stop, 5*time.Second); err != nil {
-				return fmt.Errorf("remove iptables rules: %v", err)
-			}
-			log.Printf("info: iptables rules deleted.")
+			return t.Stop()
 		}
-		return nil
+	}
+	return waitForProxyShutdown(sig, listeners.Failures(), func() error {
+		return shutdownProxies(removeRedirects, listeners.Close, dnsProxy.Stop)
 	})
 }
 
@@ -341,17 +339,19 @@ func reserveIPTablesCleanupFDs() (func(), error) {
 	return release, nil
 }
 
-func stopIPTables(stop func() error, limit time.Duration) error {
-	done := make(chan error, 1)
-	go func() { done <- stop() }()
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
-	select {
-	case err := <-done:
-		return err
-	case <-timer.C:
-		return fmt.Errorf("cleanup timed out after %s; iptables rules may remain", limit)
+func shutdownProxies(removeRedirects func() error, closeListeners, stopDNS func()) error {
+	var err error
+	if removeRedirects != nil {
+		err = removeRedirects()
+		if err != nil {
+			err = fmt.Errorf("remove iptables rules: %v", err)
+		} else {
+			log.Printf("info: iptables rules deleted.")
+		}
 	}
+	closeListeners()
+	stopDNS()
+	return err
 }
 
 func startExplicitProxy() {
