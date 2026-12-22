@@ -122,6 +122,10 @@ func main() {
 	colog.ParseFields(true)
 	colog.Register()
 
+	if err := normalizeProxyEnvironment(); err != nil {
+		log.Fatalf("alert: Configure proxy environment: %v", err)
+	}
+
 	exporter, err := transproxy.NewExporter()
 	if err != nil {
 		panic(err)
@@ -153,14 +157,31 @@ func startExplicitProxyOnly(level colog.Level, e *transproxy.Exporter) {
 	log.Printf("info: go-transproxy exited.")
 }
 
-func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
-	// handling no_proxy environment
-	noProxy := os.Getenv("no_proxy")
-	if noProxy == "" {
-		noProxy = os.Getenv("NO_PROXY")
+func normalizeProxyEnvironment() error {
+	for _, lower := range []string{"http_proxy", "https_proxy", "no_proxy"} {
+		upper := strings.ToUpper(lower)
+		lowValue, upValue := os.Getenv(lower), os.Getenv(upper)
+		if lowValue == upValue {
+			continue
+		}
+		target, value := upper, lowValue
+		if lowValue == "" {
+			if lower == "http_proxy" && os.Getenv("REQUEST_METHOD") != "" {
+				return fmt.Errorf("refusing to use %s in a CGI environment", upper)
+			}
+			target, value = lower, upValue
+		} else if upValue != "" {
+			log.Printf("warn: Conflicting proxy variables; using %s instead of %s", lower, upper)
+		}
+		if err := os.Setenv(target, value); err != nil {
+			return fmt.Errorf("set %s: %v", target, err)
+		}
 	}
+	return nil
+}
 
-	np := parseNoProxy(noProxy)
+func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
+	np := parseNoProxy(os.Getenv("no_proxy"))
 	// start servers
 	tcpProxy := transproxy.NewTCPProxy(
 		transproxy.TCPProxyConfig{
@@ -346,6 +367,10 @@ func parseNoProxy(noProxy string) transproxy.NoProxy {
 	var domainArray []string
 
 	for _, v := range p {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
 		ip := net.ParseIP(v)
 		if ip != nil {
 			ipArray = append(ipArray, v)
