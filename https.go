@@ -83,7 +83,7 @@ func (s HTTPSProxy) Start() error {
 			}
 
 			if err != nil {
-				log.Printf("warn: Failed to connect to destination - %s", err.Error())
+				logUpstreamDialFailure("warn", "HTTPS-Proxy", err)
 				return
 			}
 

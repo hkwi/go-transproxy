@@ -63,7 +63,7 @@ func (s TCPProxy) Start() error {
 			}
 
 			if err != nil {
-				log.Printf("error: Failed to connect to destination - %s category='TCP-Proxy'", err.Error())
+				logUpstreamDialFailure("error", "TCP-Proxy", err)
 				return
 			}
 

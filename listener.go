@@ -13,12 +13,17 @@ import (
 )
 
 const (
-	acceptRetryDelay = 25 * time.Millisecond
-	acceptMaxRetries = 5
+	acceptRetryDelay        = 25 * time.Millisecond
+	acceptMaxRetries        = 5
+	fdAcceptRecoveryTimeout = 10 * time.Second
+	fdAcceptMaxRetryDelay   = time.Second
 )
 
 type TCPListener struct {
 	net.Listener
+	category  string
+	closing   chan struct{}
+	closeOnce sync.Once
 }
 
 type TCPConn struct {
@@ -27,15 +32,39 @@ type TCPConn struct {
 }
 
 func NewTCPListener(listenAddress string) (*TCPListener, error) {
+	return newTCPListener(listenAddress, "TCP-Listener")
+}
+
+func newTCPListener(listenAddress, category string) (*TCPListener, error) {
 	l, err := net.Listen("tcp", listenAddress)
 	if err != nil {
 		return nil, err
 	}
-	return &TCPListener{Listener: l}, nil
+	return &TCPListener{Listener: l, category: category, closing: make(chan struct{})}, nil
 }
 
 func (l *TCPListener) Accept() (net.Conn, error) {
-	return acceptWithRecovery(l.Addr(), l.accept, time.Sleep)
+	return acceptWithRecovery(l.Addr(), l.category, l.accept, time.Now, l.waitForRetry)
+}
+
+func (l *TCPListener) Close() error {
+	l.closeOnce.Do(func() {
+		if l.closing != nil {
+			close(l.closing)
+		}
+	})
+	return l.Listener.Close()
+}
+
+func (l *TCPListener) waitForRetry(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-l.closing:
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 type originalDstError struct{ err error }
@@ -66,11 +95,19 @@ func (l *TCPListener) accept() (net.Conn, error) {
 	return &TCPConn{TCPConn: tc, OrigAddr: orig.String()}, nil
 }
 
-func acceptWithRecovery(addr net.Addr, accept func() (net.Conn, error), wait func(time.Duration)) (net.Conn, error) {
+func acceptWithRecovery(addr net.Addr, category string, accept func() (net.Conn, error), now func() time.Time, wait func(time.Duration) bool) (net.Conn, error) {
 	retries := 0
+	var fdSince time.Time
+	fdDelay := acceptRetryDelay
+	fdRetries := 0
+	var fdPhase, fdErrno string
 	for {
 		conn, err := accept()
 		if err == nil {
+			if fdRetries != 0 {
+				log.Printf("info: category='%s' event=fd_recovered phase=%s errno=%s listener=%q retries=%d elapsedMs=%d",
+					category, fdPhase, fdErrno, addr, fdRetries, now().Sub(fdSince)/time.Millisecond)
+			}
 			if retries != 0 {
 				log.Printf("info: Accept recovered on %s after %d retries", addr, retries)
 			}
@@ -82,6 +119,37 @@ func acceptWithRecovery(addr net.Addr, accept func() (net.Conn, error), wait fun
 		if setupFailed {
 			cause = setup.err
 		}
+		if errno := fileLimitErrno(cause); errno != "" {
+			phase := "accept"
+			if setupFailed {
+				phase = "original_destination"
+			}
+			observed := now()
+			if fdRetries == 0 {
+				fdSince, fdPhase, fdErrno = observed, phase, errno
+				log.Printf("warn: category='%s' event=fd_exhausted phase=%s errno=%s listener=%q recoveryTimeoutMs=%d error=%q",
+					category, phase, errno, addr, fdAcceptRecoveryTimeout/time.Millisecond, err)
+			}
+			elapsed := observed.Sub(fdSince)
+			remaining := fdAcceptRecoveryTimeout - elapsed
+			if remaining <= 0 {
+				return nil, fmt.Errorf("event=fd_recovery_timeout phase=%s errno=%s listener=%q retries=%d elapsedMs=%d: %v",
+					phase, errno, addr, fdRetries, elapsed/time.Millisecond, err)
+			}
+			delay := fdDelay
+			if delay > remaining {
+				delay = remaining
+			}
+			if !wait(delay) {
+				return nil, fmt.Errorf("listener on %s closed during accept recovery", addr)
+			}
+			fdRetries++
+			fdDelay *= 2
+			if fdDelay > fdAcceptMaxRetryDelay {
+				fdDelay = fdAcceptMaxRetryDelay
+			}
+			continue
+		}
 		if syscallErr, ok := cause.(*os.SyscallError); ok {
 			cause = syscallErr.Err
 		}
@@ -92,7 +160,9 @@ func acceptWithRecovery(addr net.Addr, accept func() (net.Conn, error), wait fun
 			if retries == 0 {
 				log.Printf("warn: Temporary accept failure on %s; retrying: %v", addr, err)
 			}
-			wait(acceptRetryDelay << uint(retries))
+			if !wait(acceptRetryDelay << uint(retries)) {
+				return nil, fmt.Errorf("listener on %s closed during accept recovery", addr)
+			}
 			retries++
 			continue
 		}
@@ -144,7 +214,7 @@ func (g *ListenerGroup) Failures() <-chan error {
 }
 
 func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) error) error {
-	l, err := NewTCPListener(addr)
+	l, err := newTCPListener(addr, category)
 	if err != nil {
 		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
 	}
