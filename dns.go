@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -72,13 +73,17 @@ func (s *DNSProxy) Start() error {
 		return fmt.Errorf("DNS proxy already started")
 	}
 
-	var doh dns.Handler
+	var doh *dnsHTTPUpstream
 	if s.DNSOverHTTPSEnabled {
+		endpoint, err := url.Parse(s.Endpoint)
+		if err != nil {
+			return fmt.Errorf("invalid DNS-over-HTTPS endpoint URL")
+		}
 		provider, err := secop.NewGDNSProvider(s.Endpoint, &secop.GDNSOptions{Pad: true})
 		if err != nil {
 			return fmt.Errorf("initialize DNS-over-HTTPS: %v", err)
 		}
-		doh = dns.HandlerFunc(secop.NewHandler(provider, &secop.HandlerOptions{}).Handle)
+		doh = &dnsHTTPUpstream{host: endpoint.Host, provider: provider}
 		log.Printf("info: Using DNS-over-HTTPS category='DNS-Proxy'")
 	} else if s.PublicDNS != "" {
 		log.Printf("info: Using public DNS %s category='DNS-Proxy'", s.PublicDNS)
@@ -141,31 +146,55 @@ func startDNSListener(addr, network string, handler dns.Handler) (*dnsListener, 
 	return listener, nil
 }
 
-func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh dns.Handler) {
+func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstream) {
+	observation := newDNSObservation(w, req)
+	defer observation.logResponse()
+
 	if len(req.Question) == 0 {
-		dns.HandleFailed(w, req)
+		observation.failure = "no_question"
+		dns.HandleFailed(observation, req)
 		return
 	}
-	q := req.Question[0]
-	host, _, _ := net.SplitHostPort(w.RemoteAddr().String())
-	log.Printf("info: category='DNS-Proxy' remoteAddr='%s' questionName='%s' questionType='%s'", host, q.Name, dns.TypeToString[q.Qtype])
-
-	if s.usePrivateDNS(q.Name, s.PublicDNS != "" || doh != nil) {
+	if s.usePrivateDNS(req.Question[0].Name, s.PublicDNS != "" || doh != nil) {
 		if s.PrivateDNS == "" {
-			log.Printf("warn: No private DNS for %s category='DNS-Proxy'", q.Name)
-			dns.HandleFailed(w, req)
+			observation.failure = "no_private_dns"
+			dns.HandleFailed(observation, req)
 			return
 		}
 		client := s.udpClient
 		if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
 			client = s.tcpClient
 		}
-		forwardDNS(w, req, client, s.PrivateDNS)
+		forwardDNS(observation, req, client, s.PrivateDNS)
 	} else if doh != nil {
-		doh.ServeDNS(w, req)
+		doh.serve(observation, req)
 	} else {
-		forwardDNS(w, req, s.tcpClient, s.PublicDNS)
+		forwardDNS(observation, req, s.tcpClient, s.PublicDNS)
 	}
+}
+
+type dnsHTTPUpstream struct {
+	host     string
+	provider secop.Provider
+}
+
+func (u *dnsHTTPUpstream) serve(w *dnsObservation, req *dns.Msg) {
+	w.upstream, w.upstreamTransport = u.host, "https"
+	provider := observedDoHProvider{Provider: u.provider, observation: w}
+	secop.NewHandler(provider, &secop.HandlerOptions{}).Handle(w, req)
+}
+
+type observedDoHProvider struct {
+	secop.Provider
+	observation *dnsObservation
+}
+
+func (p observedDoHProvider) Query(q secop.DNSQuestion) (*secop.DNSResponse, error) {
+	resp, err := p.Provider.Query(q)
+	if err != nil {
+		p.observation.failure = upstreamFailure(err)
+	}
+	return resp, err
 }
 
 func (s *DNSProxy) usePrivateDNS(name string, hasPublicUpstream bool) bool {
@@ -185,8 +214,12 @@ func (s *DNSProxy) usePrivateDNS(name string, hasPublicUpstream bool) bool {
 	return false
 }
 
-func forwardDNS(w dns.ResponseWriter, req *dns.Msg, client *dns.Client, upstream string) {
+func forwardDNS(w *dnsObservation, req *dns.Msg, client *dns.Client, upstream string) {
+	w.upstream, w.upstreamTransport = upstream, client.Net
 	resp, _, err := client.Exchange(req, upstream)
+	if resp != nil {
+		w.upstreamID = dnsID(resp.Id)
+	}
 	if err == dns.ErrTruncated && resp != nil && resp.Id == req.Id && resp.Response && resp.Truncated {
 		truncated := new(dns.Msg).SetRcode(req, resp.Rcode)
 		truncated.Truncated = true
@@ -194,13 +227,15 @@ func forwardDNS(w dns.ResponseWriter, req *dns.Msg, client *dns.Client, upstream
 		resp, err = truncated, nil
 	}
 	if err != nil {
-		log.Printf("warn: DNS query for %s via %s to %s failed: %v category='DNS-Proxy'", req.Question[0].Name, client.Net, upstream, err)
+		w.failure = upstreamFailure(err)
+		if resp != nil && resp.Id != req.Id {
+			w.failure = "upstream_id_mismatch"
+		}
+		w.upstreamError = err
 		dns.HandleFailed(w, req)
 		return
 	}
-	if err := w.WriteMsg(resp); err != nil {
-		log.Printf("warn: DNS response for %s failed: %v category='DNS-Proxy'", req.Question[0].Name, err)
-	}
+	w.WriteMsg(resp)
 }
 
 func (s *DNSProxy) Stop() {
