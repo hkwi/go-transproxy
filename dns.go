@@ -139,6 +139,9 @@ func startDNSListener(addr, network string, handler dns.Handler) (*dnsListener, 
 }
 
 func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstream) {
+	if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
+		w = newDNSUDPResponseWriter(w, req)
+	}
 	observation := newDNSObservation(w, req)
 	defer observation.logResponse()
 
@@ -163,6 +166,42 @@ func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstre
 	} else {
 		forwardDNS(observation, req, s.tcpClient, s.PublicDNS)
 	}
+}
+
+type dnsUDPResponseWriter struct {
+	dns.ResponseWriter
+	request *dns.Msg
+	limit   int
+}
+
+func newDNSUDPResponseWriter(w dns.ResponseWriter, req *dns.Msg) dnsUDPResponseWriter {
+	const maxIPv4UDPPayload = 65535 - 20 - 8
+	limit := dns.MinMsgSize
+	if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > limit {
+		limit = int(opt.UDPSize())
+		if limit > maxIPv4UDPPayload {
+			limit = maxIPv4UDPPayload
+		}
+	}
+	return dnsUDPResponseWriter{ResponseWriter: w, request: req, limit: limit}
+}
+
+func (w dnsUDPResponseWriter) WriteMsg(msg *dns.Msg) error {
+	if msg.Len() > w.limit {
+		if msg.IsTsig() != nil {
+			return fmt.Errorf("signed DNS response exceeds the %d-byte UDP limit", w.limit)
+		}
+		msg.Compress = true
+		if msg.Len() > w.limit {
+			truncated := dns.Msg{MsgHdr: msg.MsgHdr, Question: w.request.Question}
+			truncated.Truncated = true
+			if opt := w.request.IsEdns0(); opt != nil {
+				truncated.SetEdns0(dns.MinMsgSize, opt.Do())
+			}
+			*msg = truncated
+		}
+	}
+	return w.ResponseWriter.WriteMsg(msg)
 }
 
 type dnsHTTPUpstream struct {
