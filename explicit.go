@@ -25,6 +25,7 @@ type ExplicitProxy struct {
 }
 
 type ExplicitProxyConfig struct {
+	Listeners             *ListenerGroup
 	ListenAddress         string
 	UseProxyAuthorization bool
 }
@@ -66,15 +67,7 @@ func (s ExplicitProxy) Start() error {
 		s.proxyTransport = &http.Transport{Proxy: http.ProxyURL(u)}
 	}
 
-	handler := http.HandlerFunc(s.handleRequest)
-
-	log.Printf("info: Start listener on %s category='%s'", s.ListenAddress, s.category)
-
-	go func() {
-		http.ListenAndServe(s.ListenAddress, handler)
-	}()
-
-	return nil
+	return s.Listeners.StartHTTP(s.ListenAddress, s.category, http.HandlerFunc(s.handleRequest))
 }
 
 func (s ExplicitProxy) handleRequest(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"time"
@@ -147,6 +148,21 @@ func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) er
 	if err != nil {
 		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
 	}
+	return g.serve(l, category, func() error { return serve(l) })
+}
+
+func (g *ListenerGroup) StartHTTP(addr, category string, handler http.Handler) error {
+	if addr == "" {
+		addr = ":http"
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("%s: listen on %s: %v", category, addr, err)
+	}
+	return g.serve(l, category, func() error { return http.Serve(l, handler) })
+}
+
+func (g *ListenerGroup) serve(l net.Listener, category string, serve func() error) error {
 	if g != nil {
 		g.mu.Lock()
 		if g.closed {
@@ -159,7 +175,7 @@ func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) er
 	}
 	log.Printf("info: Started listener on %s category='%s'", l.Addr(), category)
 	go func() {
-		err := serve(l)
+		err := serve()
 		l.Close()
 		g.reportFailure(fmt.Errorf("%s listener on %s stopped: %v", category, l.Addr(), err))
 	}()

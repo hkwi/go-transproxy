@@ -3,6 +3,7 @@ package transproxy
 import (
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"syscall"
@@ -137,5 +138,36 @@ func TestListenerGroupCloseUnblocksAccept(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("listener was left open by supervisor shutdown")
+	}
+}
+
+func TestListenerGroupServesAndSupervisesPlainHTTP(t *testing.T) {
+	group := NewListenerGroup()
+	defer group.Close()
+	if err := group.StartHTTP("127.0.0.1:0", "test-http", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})); err != nil {
+		t.Fatal(err)
+	}
+	l := group.listeners[0]
+	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://" + l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected status %d, got %d", http.StatusNoContent, resp.StatusCode)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case failure := <-group.Failures():
+		if !strings.Contains(failure.Error(), "test-http listener on "+l.Addr().String()+" stopped:") {
+			t.Fatalf("unexpected listener failure: %v", failure)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HTTP listener failure never reached the supervisor")
 	}
 }

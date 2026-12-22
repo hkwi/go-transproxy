@@ -132,29 +132,33 @@ func main() {
 	}
 	prometheus.MustRegister(exporter)
 
-	log.Printf("info: Start listener on %s category='Prometheus-Exporter'", *metricsListenAddress)
-	http.Handle("/metrics", promhttp.Handler())
-	go func() {
-		http.ListenAndServe(*metricsListenAddress, nil)
-	}()
-
-	if *explicitProxyOnly {
-		startExplicitProxyOnly(level, exporter)
-	} else if err := startAllProxy(level, exporter); err != nil {
+	if err := runProxies(level, exporter); err != nil {
 		log.Fatalf("alert: Proxy stopped: %v", err)
 	}
 }
 
-func startExplicitProxyOnly(level colog.Level, e *transproxy.Exporter) {
-	startExplicitProxy()
+func runProxies(level colog.Level, exporter *transproxy.Exporter) error {
+	listeners := transproxy.NewListenerGroup()
+	defer listeners.Close()
+	metrics := http.NewServeMux()
+	metrics.Handle("/metrics", promhttp.Handler())
+	if err := listeners.StartHTTP(*metricsListenAddress, "Prometheus-Exporter", metrics); err != nil {
+		return err
+	}
+	if err := startExplicitProxy(listeners); err != nil {
+		return err
+	}
+	if !*explicitProxyOnly {
+		return startAllProxy(level, exporter, listeners)
+	}
 
-	// serve until exit
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-
-	log.Printf("info: Proxy servers stopping.")
-	log.Printf("info: go-transproxy exited.")
+	defer signal.Stop(sig)
+	return waitForProxyShutdown(sig, listeners.Failures(), func() error {
+		listeners.Close()
+		return nil
+	})
 }
 
 func normalizeProxyEnvironment() error {
@@ -180,9 +184,7 @@ func normalizeProxyEnvironment() error {
 	return nil
 }
 
-func startAllProxy(level colog.Level, exporter *transproxy.Exporter) error {
-	listeners := transproxy.NewListenerGroup()
-	defer listeners.Close()
+func startAllProxy(level colog.Level, exporter *transproxy.Exporter, listeners *transproxy.ListenerGroup) error {
 	np := parseNoProxy(os.Getenv("no_proxy"))
 	// start servers
 	tcpProxy := transproxy.NewTCPProxy(
@@ -239,8 +241,6 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) error {
 	if err := httpsProxy.Start(); err != nil {
 		return err
 	}
-
-	startExplicitProxy()
 
 	log.Printf("info: All proxy servers started.")
 
@@ -355,26 +355,16 @@ func shutdownProxies(removeRedirects func() error, closeListeners, stopDNS func(
 	return err
 }
 
-func startExplicitProxy() {
-	explicitProxyWithAuth := transproxy.NewExplicitProxy(
-		transproxy.ExplicitProxyConfig{
-			ListenAddress:         *explicitProxyWithAuthListenAddress,
-			UseProxyAuthorization: true,
-		},
-	)
-	if err := explicitProxyWithAuth.Start(); err != nil {
-		log.Fatalf("alert: %s", err.Error())
+func startExplicitProxy(listeners *transproxy.ListenerGroup) error {
+	for _, config := range []transproxy.ExplicitProxyConfig{
+		{Listeners: listeners, ListenAddress: *explicitProxyWithAuthListenAddress, UseProxyAuthorization: true},
+		{Listeners: listeners, ListenAddress: *explicitProxyListenAddress},
+	} {
+		if err := transproxy.NewExplicitProxy(config).Start(); err != nil {
+			return err
+		}
 	}
-
-	explicitProxy := transproxy.NewExplicitProxy(
-		transproxy.ExplicitProxyConfig{
-			ListenAddress:         *explicitProxyListenAddress,
-			UseProxyAuthorization: false,
-		},
-	)
-	if err := explicitProxy.Start(); err != nil {
-		log.Fatalf("alert: %s", err.Error())
-	}
+	return nil
 }
 
 func useDNSProxy() bool {
