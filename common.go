@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/cybozu-go/netutil"
+	"github.com/miekg/dns"
 )
 
 var pool = sync.Pool{
@@ -79,14 +80,34 @@ func httpProxyFromRule(noProxy NoProxy) func(*http.Request) (*url.URL, error) {
 	}
 }
 
+func matchesNoProxyDomain(domains []string, name string) bool {
+	if len(domains) == 0 || name == "" {
+		return false
+	}
+	name = strings.ToLower(dns.Fqdn(name))
+	for _, domain := range domains {
+		domain = strings.TrimSpace(domain)
+		if domain == "" {
+			continue
+		}
+		domain = strings.ToLower(dns.Fqdn(domain))
+		if strings.HasPrefix(domain, ".") && domain != "." {
+			if strings.HasSuffix(name, domain) {
+				return true
+			}
+		} else if dns.IsSubDomain(domain, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func useProxy(noProxy NoProxy, target string) bool {
 	// TODO resolve target domain
 
-	for _, d := range noProxy.Domains {
-		if strings.HasSuffix(target, d) {
-			log.Printf("debug: NO_PROXY: Matched no_proxy domain. Direct for %s", target)
-			return false
-		}
+	if matchesNoProxyDomain(noProxy.Domains, target) {
+		log.Printf("debug: NO_PROXY: Matched no_proxy domain. Direct for %s", target)
+		return false
 	}
 
 	for _, ip := range noProxy.IPs {

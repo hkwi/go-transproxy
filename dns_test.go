@@ -172,8 +172,10 @@ func TestDNSProxyRollsBackUDPWhenTCPBindFails(t *testing.T) {
 	conn.Close()
 }
 
-func TestDNSProxySplitRouting(t *testing.T) {
-	proxy := NewDNSProxy(DNSProxyConfig{NoProxyDomains: []string{"", ".internal.test", "corp.test"}})
+func TestNoProxyDomainRoutingConsistentBetweenDNSAndConnections(t *testing.T) {
+	domains := []string{"", ".INTERNAL.TEST.", " Corp.Test "}
+	proxy := NewDNSProxy(DNSProxyConfig{NoProxyDomains: domains})
+	noProxy := NoProxy{Domains: domains}
 	for name, want := range map[string]bool{
 		"external.test.":     false,
 		"internal.test.":     false,
@@ -184,6 +186,9 @@ func TestDNSProxySplitRouting(t *testing.T) {
 	} {
 		if got := proxy.usePrivateDNS(name, true); got != want {
 			t.Errorf("private DNS route for %q = %t, want %t", name, got, want)
+		}
+		if got := !useProxy(noProxy, name); got != want {
+			t.Errorf("direct connection route for %q = %t, want %t", name, got, want)
 		}
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"log"
 	"net"
 	"net/url"
-	"strings"
 	"time"
 
 	secop "github.com/fardog/secureoperator"
@@ -39,14 +38,6 @@ type DNSProxyConfig struct {
 func NewDNSProxy(c DNSProxyConfig) *DNSProxy {
 	c.PublicDNS = withDNSPort(c.PublicDNS)
 	c.PrivateDNS = withDNSPort(c.PrivateDNS)
-
-	var domains []string
-	for _, domain := range c.NoProxyDomains {
-		if domain = strings.TrimSpace(domain); domain != "" {
-			domains = append(domains, strings.ToLower(dns.Fqdn(domain)))
-		}
-	}
-	c.NoProxyDomains = domains
 
 	return &DNSProxy{
 		DNSProxyConfig: c,
@@ -198,20 +189,7 @@ func (p observedDoHProvider) Query(q secop.DNSQuestion) (*secop.DNSResponse, err
 }
 
 func (s *DNSProxy) usePrivateDNS(name string, hasPublicUpstream bool) bool {
-	if !hasPublicUpstream {
-		return true
-	}
-	name = strings.ToLower(dns.Fqdn(name))
-	for _, domain := range s.NoProxyDomains {
-		if strings.HasPrefix(domain, ".") && domain != "." {
-			if strings.HasSuffix(name, domain) {
-				return true
-			}
-		} else if dns.IsSubDomain(domain, name) {
-			return true
-		}
-	}
-	return false
+	return !hasPublicUpstream || matchesNoProxyDomain(s.NoProxyDomains, name)
 }
 
 func forwardDNS(w *dnsObservation, req *dns.Msg, client *dns.Client, upstream string) {
