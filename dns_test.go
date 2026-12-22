@@ -38,13 +38,13 @@ func testDNSAnswer(w dns.ResponseWriter, q *dns.Msg) {
 }
 
 func TestDNSProxyPrivateOnlyOnBothTransports(t *testing.T) {
-	tcpUpstream, err := startDNSListener("127.0.0.1:0", "tcp", dns.HandlerFunc(testDNSAnswer))
+	tcpUpstream, err := startDNSListener("127.0.0.1:0", "tcp", nil, dns.HandlerFunc(testDNSAnswer))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer (&DNSProxy{listeners: []*dnsListener{tcpUpstream}}).Stop()
 	upstreamAddr := testDNSAddress(tcpUpstream)
-	udpUpstream, err := startDNSListener(upstreamAddr, "udp", dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+	udpUpstream, err := startDNSListener(upstreamAddr, "udp", nil, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		r := new(dns.Msg).SetReply(q)
 		r.Truncated = true
 		_ = w.WriteMsg(r)
@@ -86,7 +86,7 @@ func TestDNSProxyPrivateOnlyOnBothTransports(t *testing.T) {
 }
 
 func TestDNSListenerTCPIdleConnectionDoesNotBlockQueries(t *testing.T) {
-	listener, err := startDNSListener("127.0.0.1:0", "tcp", dns.HandlerFunc(testDNSAnswer))
+	listener, err := startDNSListener("127.0.0.1:0", "tcp", nil, dns.HandlerFunc(testDNSAnswer))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestDNSProxyForwardsDoHAnswer(t *testing.T) {
 func TestDNSProxyPreservesIDsForConcurrentQueries(t *testing.T) {
 	arrivals := make(chan uint16, 2)
 	release := make(chan struct{})
-	upstream, err := startDNSListener("127.0.0.1:0", "tcp", dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+	upstream, err := startDNSListener("127.0.0.1:0", "tcp", nil, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		arrivals <- q.Id
 		select {
 		case <-release:

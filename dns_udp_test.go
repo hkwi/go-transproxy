@@ -15,7 +15,7 @@ import (
 func TestDNSProxyLimitsUDPResponses(t *testing.T) {
 	const name = "sizing.test."
 	txt := []string{strings.Repeat("a", 200), strings.Repeat("b", 200), strings.Repeat("c", 200), strings.Repeat("d", 200)}
-	upstream, err := startDNSListener("127.0.0.1:0", "tcp", dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+	upstream, err := startDNSListener("127.0.0.1:0", "tcp", nil, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		resp := new(dns.Msg).SetReply(q)
 		resp.Answer = []dns.RR{&dns.TXT{
 			Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},

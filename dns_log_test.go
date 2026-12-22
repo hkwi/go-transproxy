@@ -93,7 +93,7 @@ func TestDNSResponseLogResults(t *testing.T) {
 }
 
 func TestDNSLogDistinguishesUpstreamFailures(t *testing.T) {
-	upstream, err := startDNSListener("127.0.0.1:0", "udp", dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+	upstream, err := startDNSListener("127.0.0.1:0", "udp", nil, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		switch q.Question[0].Name {
 		case "servfail.test.":
 			dns.HandleFailed(w, q)

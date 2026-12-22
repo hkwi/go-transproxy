@@ -198,6 +198,7 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) error {
 
 	dnsProxy := transproxy.NewDNSProxy(
 		transproxy.DNSProxyConfig{
+			ListenerFailures:    listeners,
 			Enabled:             useDNSProxy(),
 			ListenAddress:       *dnsProxyListenAddress,
 			EnableUDP:           *dnsEnableUDP,

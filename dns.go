@@ -3,9 +3,11 @@ package transproxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/url"
+	"sync"
 	"time"
 
 	secop "github.com/fardog/secureoperator"
@@ -22,9 +24,13 @@ type DNSProxy struct {
 type dnsListener struct {
 	server   *dns.Server
 	stopping chan struct{}
+	done     chan struct{}
+	failures *ListenerGroup
+	failed   sync.Once
 }
 
 type DNSProxyConfig struct {
+	ListenerFailures    *ListenerGroup
 	Enabled             bool
 	ListenAddress       string
 	EnableUDP           bool
@@ -96,46 +102,120 @@ func (s *DNSProxy) Start() error {
 		if !transport.enabled {
 			continue
 		}
-		listener, err := startDNSListener(s.ListenAddress, transport.name, handler)
+		listener, err := startDNSListener(s.ListenAddress, transport.name, s.ListenerFailures, handler)
 		if err != nil {
 			s.Stop()
 			return fmt.Errorf("start %s DNS listener on %s: %v", transport.name, s.ListenAddress, err)
 		}
 		s.listeners = append(s.listeners, listener)
-		log.Printf("info: Started %s listener on %s category='DNS-Proxy'", transport.name, s.ListenAddress)
+		log.Printf("info: Started %s listener on %s category='DNS-Proxy'", transport.name, listener.server.Addr)
 	}
 	return nil
 }
 
-func startDNSListener(addr, network string, handler dns.Handler) (*dnsListener, error) {
+func startDNSListener(addr, network string, failures *ListenerGroup, handler dns.Handler) (*dnsListener, error) {
+	if addr == "" {
+		addr = ":domain"
+	}
 	ready := make(chan error, 1)
 	started := false
 	listener := &dnsListener{
 		stopping: make(chan struct{}),
+		done:     make(chan struct{}),
+		failures: failures,
 		server: &dns.Server{
-			Addr: addr, Net: network, Handler: handler,
+			Net: network, Handler: handler,
 			NotifyStartedFunc: func() {
 				started = true
 				ready <- nil
 			},
 		},
 	}
+	var socket io.Closer
+	switch network {
+	case "tcp":
+		l, err := net.Listen(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		socket = l
+		listener.server.Addr = l.Addr().String()
+		listener.server.Listener = dnsTCPAcceptor{Listener: l, owner: listener}
+	case "udp":
+		conn, err := net.ListenPacket(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		socket = conn
+		listener.server.Addr = conn.LocalAddr().String()
+		listener.server.PacketConn = conn
+		listener.server.DecorateReader = func(r dns.Reader) dns.Reader {
+			return dnsUDPReader{Reader: r, owner: listener}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported DNS transport %q", network)
+	}
+
 	go func() {
-		err := listener.server.ListenAndServe()
+		defer close(listener.done)
+		err := listener.server.ActivateAndServe()
 		if !started {
+			socket.Close()
 			ready <- err
 			return
 		}
-		select {
-		case <-listener.stopping:
-		default:
-			log.Printf("error: %s DNS listener on %s stopped: %v category='DNS-Proxy'", network, addr, err)
-		}
+		listener.reportStopped(err)
 	}()
 	if err := <-ready; err != nil {
 		return nil, err
 	}
 	return listener, nil
+}
+
+func (l *dnsListener) observeSocketError(err error) {
+	if err == nil {
+		return
+	}
+	if e, ok := err.(net.Error); ok && e.Temporary() {
+		return
+	}
+	l.reportStopped(err)
+}
+
+func (l *dnsListener) reportStopped(err error) {
+	select {
+	case <-l.stopping:
+		return
+	default:
+	}
+	l.failed.Do(func() {
+		if err == nil {
+			err = fmt.Errorf("server returned without shutdown")
+		}
+		l.failures.reportFailure(fmt.Errorf("%s DNS listener on %s stopped: %v", l.server.Net, l.server.Addr, err))
+	})
+}
+
+type dnsTCPAcceptor struct {
+	net.Listener
+	owner *dnsListener
+}
+
+func (a dnsTCPAcceptor) Accept() (net.Conn, error) {
+	conn, err := a.Listener.Accept()
+	a.owner.observeSocketError(err)
+	return conn, err
+}
+
+type dnsUDPReader struct {
+	dns.Reader
+	owner *dnsListener
+}
+
+func (r dnsUDPReader) ReadUDP(conn *net.UDPConn, timeout time.Duration) ([]byte, *dns.SessionUDP, error) {
+	msg, session, err := r.Reader.ReadUDP(conn, timeout)
+	r.owner.observeSocketError(err)
+	return msg, session, err
 }
 
 func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstream) {

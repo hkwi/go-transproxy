@@ -161,21 +161,24 @@ func (g *ListenerGroup) start(addr, category string, serve func(*TCPListener) er
 	go func() {
 		err := serve(l)
 		l.Close()
-		failure := fmt.Errorf("%s listener on %s stopped: %v", category, l.Addr(), err)
-		if g == nil {
-			log.Printf("error: %v", failure)
-			return
-		}
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		if !g.closed {
-			select {
-			case g.failures <- failure:
-			default:
-			}
-		}
+		g.reportFailure(fmt.Errorf("%s listener on %s stopped: %v", category, l.Addr(), err))
 	}()
 	return nil
+}
+
+func (g *ListenerGroup) reportFailure(err error) {
+	if g == nil {
+		log.Printf("error: %v", err)
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.closed {
+		select {
+		case g.failures <- err:
+		default:
+		}
+	}
 }
 
 func (g *ListenerGroup) Close() {
