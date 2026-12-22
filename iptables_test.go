@@ -46,34 +46,49 @@ func TestIPTablesDNSRulesMatchEnabledTransports(t *testing.T) {
 }
 
 type fakeIPTables struct {
-	existing, failOnInsert, failOnDelete string
-	inserted, deleted                    []string
-}
-
-func (*fakeIPTables) ruleKey(table, chain string, args []string) string {
-	return strings.Join(append([]string{table, chain}, args...), " ")
+	rules, inserted, deleted                 []string
+	failOnExists, failOnInsert, failOnDelete string
 }
 
 func (f *fakeIPTables) Exists(table, chain string, args ...string) (bool, error) {
-	return f.ruleKey(table, chain, args) == f.existing, nil
+	key := strings.Join(append([]string{table, chain}, args...), " ")
+	if key == f.failOnExists {
+		return false, errors.New("test check failure")
+	}
+	for _, existing := range f.rules {
+		if existing == key {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (f *fakeIPTables) Insert(table, chain string, pos int, args ...string) error {
-	key := f.ruleKey(table, chain, args)
+	key := strings.Join(append([]string{table, chain}, args...), " ")
 	if key == f.failOnInsert {
 		return errors.New("test insert failure")
 	}
+	if pos != 1 {
+		return errors.New("test backend expects insertion at the head of the chain")
+	}
+	f.rules = append([]string{key}, f.rules...)
 	f.inserted = append(f.inserted, key)
 	return nil
 }
 
 func (f *fakeIPTables) Delete(table, chain string, args ...string) error {
-	key := f.ruleKey(table, chain, args)
+	key := strings.Join(append([]string{table, chain}, args...), " ")
 	if key == f.failOnDelete {
 		return errors.New("test delete failure")
 	}
-	f.deleted = append(f.deleted, key)
-	return nil
+	for i, existing := range f.rules {
+		if existing == key {
+			f.rules = append(f.rules[:i], f.rules[i+1:]...)
+			f.deleted = append(f.deleted, key)
+			return nil
+		}
+	}
+	return errors.New("test rule does not exist")
 }
 
 func TestIPTablesRollsBackOnlyInsertedRules(t *testing.T) {
@@ -94,18 +109,62 @@ func TestIPTablesRollsBackOnlyInsertedRules(t *testing.T) {
 	}
 }
 
-func TestIPTablesDoesNotDeletePreexistingRules(t *testing.T) {
-	rule := redirect(PREROUTING, "udp", 3131, "--dport", "53")
-	backend := &fakeIPTables{existing: strings.Join(rule, " ")}
-	rules := &IPTables{iptables: backend, rules: [][]string{rule}}
-	if err := rules.Start(); err == nil {
-		t.Fatal("expected preexisting rule error")
+func TestIPTablesReplacesMatchingRulesAndRestoresPriority(t *testing.T) {
+	http := redirect(PREROUTING, "tcp", 3129, "--dport", "80")
+	tcp := redirect(PREROUTING, "tcp", 3128, "-m", "multiport", "--dport", "53,80")
+	dns := redirect(PREROUTING, "tcp", 3131, "--dport", "53")
+	h, p, d := strings.Join(http, " "), strings.Join(tcp, " "), strings.Join(dns, " ")
+	foreign := strings.Join(redirect(PREROUTING, "tcp", 3131, "--dport", "53", "-d", "192.0.2.53"), " ")
+
+	for _, tc := range []struct {
+		name     string
+		leftover []string
+	}{
+		{"all rules remain", []string{h, p, d, foreign}},
+		{"partial install and duplicate", []string{d, foreign, d}},
+		{"only unrelated rule", []string{foreign}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeIPTables{rules: append([]string(nil), tc.leftover...)}
+			tables := &IPTables{iptables: backend, rules: [][]string{http, tcp, dns}}
+			if err := tables.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{d, p, h, foreign}; !reflect.DeepEqual(backend.rules, want) {
+				t.Fatalf("rules after restart = %q, want %q", backend.rules, want)
+			}
+			if err := tables.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{foreign}; !reflect.DeepEqual(backend.rules, want) {
+				t.Fatalf("rules after shutdown = %q, want %q", backend.rules, want)
+			}
+		})
 	}
-	if err := rules.Stop(); err != nil {
-		t.Fatal(err)
-	}
-	if len(backend.inserted) != 0 || len(backend.deleted) != 0 {
-		t.Fatalf("modified preexisting rules: inserted=%v deleted=%v", backend.inserted, backend.deleted)
+}
+
+func TestIPTablesDoesNotInsertWhenStaleRuleCheckOrDeleteFails(t *testing.T) {
+	first := redirect(PREROUTING, "udp", 3131, "--dport", "53")
+	second := redirect(PREROUTING, "tcp", 3131, "--dport", "53")
+	existing := strings.Join(first, " ")
+	for _, tc := range []struct {
+		name, failOnExists, failOnDelete, wantErr string
+	}{
+		{"preflight", strings.Join(second, " "), "", "test check failure"},
+		{"stale removal", "", existing, "test delete failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeIPTables{
+				rules: []string{existing}, failOnExists: tc.failOnExists, failOnDelete: tc.failOnDelete,
+			}
+			rules := &IPTables{iptables: backend, rules: [][]string{first, second}}
+			if err := rules.Start(); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q, got %v", tc.wantErr, err)
+			}
+			if len(backend.inserted) != 0 || len(backend.deleted) != 0 {
+				t.Fatalf("unexpected rule mutations: inserted=%v deleted=%v", backend.inserted, backend.deleted)
+			}
+		})
 	}
 }
 
@@ -128,5 +187,38 @@ func TestIPTablesReportsFailedRollback(t *testing.T) {
 	}
 	if want := []string{strings.Join(first, " ")}; !reflect.DeepEqual(backend.deleted, want) {
 		t.Fatalf("deleted %v, wanted %v", backend.deleted, want)
+	}
+}
+
+func TestIPTablesNewInstanceRecoversAfterFailedRollback(t *testing.T) {
+	first := redirect(PREROUTING, "udp", 3131, "--dport", "53")
+	second := redirect(PREROUTING, "tcp", 3131, "--dport", "53")
+	firstKey, secondKey := strings.Join(first, " "), strings.Join(second, " ")
+	foreign := strings.Join(redirect(PREROUTING, "tcp", 3153, "--dport", "53"), " ")
+	backend := &fakeIPTables{
+		rules: []string{foreign}, failOnInsert: secondKey, failOnDelete: firstKey,
+	}
+	plan := [][]string{first, second}
+	previous := &IPTables{iptables: backend, rules: plan}
+	if err := previous.Start(); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("expected incomplete rollback, got %v", err)
+	}
+	if want := []string{firstKey, foreign}; !reflect.DeepEqual(backend.rules, want) {
+		t.Fatalf("rules after failed rollback = %q, want %q", backend.rules, want)
+	}
+
+	backend.failOnInsert, backend.failOnDelete = "", ""
+	restarted := &IPTables{iptables: backend, rules: plan}
+	if err := restarted.Start(); err != nil {
+		t.Fatalf("restart after failed rollback: %v", err)
+	}
+	if want := []string{secondKey, firstKey, foreign}; !reflect.DeepEqual(backend.rules, want) {
+		t.Fatalf("rules after restart = %q, want %q", backend.rules, want)
+	}
+	if err := restarted.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{foreign}; !reflect.DeepEqual(backend.rules, want) {
+		t.Fatalf("rules after eventual shutdown = %q, want %q", backend.rules, want)
 	}
 }

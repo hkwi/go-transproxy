@@ -2,6 +2,7 @@ package transproxy
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -104,14 +105,11 @@ func redirect(chain, protocol string, toPort int, match ...string) []string {
 }
 
 func (t *IPTables) Start() error {
-	for _, rule := range t.rules {
-		exists, err := t.iptables.Exists(rule[0], rule[1], rule[2:]...)
-		if err != nil {
-			return fmt.Errorf("check iptables rule %s: %v", formatRule(rule), err)
-		}
-		if exists {
-			return fmt.Errorf("iptables rule already exists: %s", formatRule(rule))
-		}
+	if len(t.applied) != 0 {
+		return fmt.Errorf("iptables instance still has applied rules")
+	}
+	if err := t.removeStaleRules(); err != nil {
+		return err
 	}
 	for _, rule := range t.rules {
 		if err := t.iptables.Insert(rule[0], rule[1], 1, rule[2:]...); err != nil {
@@ -123,6 +121,51 @@ func (t *IPTables) Start() error {
 		t.applied = append(t.applied, rule)
 	}
 	return nil
+}
+
+func (t *IPTables) removeStaleRules() error {
+	var stale [][]string
+	for _, rule := range t.rules {
+		exists, err := t.ruleExists(rule)
+		if err != nil {
+			return err
+		}
+		if exists {
+			stale = append(stale, rule)
+		}
+	}
+	for _, rule := range stale {
+		if err := t.removeStaleCopies(rule); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *IPTables) removeStaleCopies(rule []string) error {
+	const maxCopies = 32
+	for removed := 1; removed <= maxCopies; removed++ {
+		if err := t.iptables.Delete(rule[0], rule[1], rule[2:]...); err != nil {
+			return fmt.Errorf("remove stale iptables rule %s: %v", formatRule(rule), err)
+		}
+		exists, err := t.ruleExists(rule)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			log.Printf("info: Removed %d existing matching iptables rule(s): %s", removed, formatRule(rule))
+			return nil
+		}
+	}
+	return fmt.Errorf("more than %d existing copies of iptables rule %s", maxCopies, formatRule(rule))
+}
+
+func (t *IPTables) ruleExists(rule []string) (bool, error) {
+	exists, err := t.iptables.Exists(rule[0], rule[1], rule[2:]...)
+	if err != nil {
+		return false, fmt.Errorf("check iptables rule %s: %v", formatRule(rule), err)
+	}
+	return exists, nil
 }
 
 func (t *IPTables) Stop() error {
