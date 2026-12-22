@@ -124,7 +124,7 @@ func startDNSListener(addr, network string, failures *ListenerGroup, handler dns
 		done:     make(chan struct{}),
 		failures: failures,
 		server: &dns.Server{
-			Net: network, Handler: handler,
+			Net: network, Handler: handler, MsgAcceptFunc: acceptProxyDNSMessage,
 			NotifyStartedFunc: func() {
 				started = true
 				ready <- nil
@@ -170,6 +170,20 @@ func startDNSListener(addr, network string, failures *ListenerGroup, handler dns
 		return nil, err
 	}
 	return listener, nil
+}
+
+func acceptProxyDNSMessage(header dns.Header) dns.MsgAcceptAction {
+	const (
+		responseBit = 1 << 15
+		opcodeMask  = 0xf << 11
+	)
+	if header.Bits&responseBit != 0 || header.Bits&opcodeMask != dns.OpcodeUpdate<<11 {
+		return dns.DefaultMsgAcceptFunc(header)
+	}
+	if header.Qdcount != 1 {
+		return dns.MsgReject
+	}
+	return dns.MsgAccept
 }
 
 func (l *dnsListener) observeSocketError(err error) {
@@ -230,7 +244,21 @@ func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh *dnsHTTPUpstre
 		dns.HandleFailed(observation, req)
 		return
 	}
-	if s.usePrivateDNS(req.Question[0].Name, s.PublicDNS != "" || doh != nil) {
+	zone := req.Question[0]
+	private := s.usePrivateDNS(zone.Name, s.PublicDNS != "" || doh != nil)
+	if req.Opcode == dns.OpcodeUpdate {
+		if zone.Qtype != dns.TypeSOA || zone.Qclass == 0 || zone.Qclass == dns.ClassANY || zone.Qclass == dns.ClassNONE {
+			observation.failure = "invalid_update_zone"
+			observation.WriteMsg(new(dns.Msg).SetRcode(req, dns.RcodeFormatError))
+			return
+		}
+		if !private || s.PrivateDNS == "" {
+			observation.failure = "update_requires_private_dns"
+			observation.WriteMsg(new(dns.Msg).SetRcode(req, dns.RcodeRefused))
+			return
+		}
+	}
+	if private {
 		if s.PrivateDNS == "" {
 			observation.failure = "no_private_dns"
 			dns.HandleFailed(observation, req)

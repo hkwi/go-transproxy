@@ -35,8 +35,12 @@ func newDNSObservation(w dns.ResponseWriter, req *dns.Msg) *dnsObservation {
 		name = q.Name
 		qtype = dns.Type(q.Qtype).String()
 	}
-	fields := fmt.Sprintf("remoteAddr=%s remotePort=%s transport=%s questionName=%s questionType=%s requestID=%d",
-		dnsLogValue(host), dnsLogValue(port), dnsLogValue(remote.Network()), dnsLogValue(name), dnsLogValue(qtype), req.Id)
+	opcode := dns.OpcodeToString[req.Opcode]
+	if opcode == "" {
+		opcode = strconv.Itoa(req.Opcode)
+	}
+	fields := fmt.Sprintf("remoteAddr=%s remotePort=%s transport=%s questionName=%s questionType=%s opcode=%s requestID=%d",
+		dnsLogValue(host), dnsLogValue(port), dnsLogValue(remote.Network()), dnsLogValue(name), dnsLogValue(qtype), opcode, req.Id)
 	log.Printf("info: category='DNS-Proxy' event=dns_request %s", fields)
 	return &dnsObservation{
 		ResponseWriter: w, requestID: req.Id, requestFields: fields,
