@@ -89,9 +89,10 @@ var (
 		"DNS-over-HTTPS endpoint URL",
 	)
 
-	dnsEnableTCP    = fs.Bool("dns-tcp", true, "DNS Listen on TCP")
-	dnsEnableUDP    = fs.Bool("dns-udp", true, "DNS Listen on UDP")
-	disableIPTables = fs.Bool("disable-iptables", false, "Disable automatic iptables configuration")
+	dnsEnableTCP            = fs.Bool("dns-tcp", true, "DNS Listen on TCP")
+	dnsEnableUDP            = fs.Bool("dns-udp", true, "DNS Listen on UDP")
+	dnsInterceptDestination = fs.String("dns-intercept-destination", "", "IPv4 address or CIDR for automatic DNS redirection (empty matches all destinations)")
+	disableIPTables         = fs.Bool("disable-iptables", false, "Disable automatic iptables configuration")
 )
 
 func main() {
@@ -144,7 +145,7 @@ func startExplicitProxyOnly(level colog.Level, e *transproxy.Exporter) {
 	startExplicitProxy()
 
 	// serve until exit
-	sig := make(chan os.Signal)
+	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 
@@ -184,7 +185,9 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 			NoProxyDomains:      np.Domains,
 		},
 	)
-	dnsProxy.Start()
+	if err := dnsProxy.Start(); err != nil {
+		log.Fatalf("alert: %v", err)
+	}
 
 	httpProxy := transproxy.NewHTTPProxy(
 		transproxy.HTTPProxyConfig{
@@ -219,51 +222,50 @@ func startAllProxy(level colog.Level, exporter *transproxy.Exporter) {
 	tcpToPort := toPort(*tcpProxyListenAddress)
 	tcpDPorts := toPorts(*tcpProxyDestPorts)
 
-	outgoingPublicDNS := *publicDNS
-	if *dnsOverTCPDisabled {
-		outgoingPublicDNS = ""
-	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
 	var t *transproxy.IPTables
-	var err error
-
 	if !*disableIPTables {
+		outgoingPublicDNS := dnsProxy.PublicDNS
+		if *dnsOverTCPDisabled || dnsProxy.DNSOverHTTPSEnabled {
+			outgoingPublicDNS = ""
+		}
+		var err error
 		t, err = transproxy.NewIPTables(&transproxy.IPTablesConfig{
-			DNSToPort:   dnsToPort,
-			HTTPToPort:  httpToPort,
-			HTTPSToPort: httpsToPort,
-			TCPToPort:   tcpToPort,
-			TCPDPorts:   tcpDPorts,
-			PublicDNS:   outgoingPublicDNS,
+			DNSToPort:               dnsToPort,
+			DNSUDPEnabled:           dnsProxy.Enabled && dnsProxy.EnableUDP,
+			DNSTCPEnabled:           dnsProxy.Enabled && dnsProxy.EnableTCP,
+			DNSInterceptDestination: *dnsInterceptDestination,
+			HTTPToPort:              httpToPort,
+			HTTPSToPort:             httpsToPort,
+			TCPToPort:               tcpToPort,
+			TCPDPorts:               tcpDPorts,
+			PublicDNS:               outgoingPublicDNS,
 		})
 		if err != nil {
-			log.Printf("alert: %s", err.Error())
+			log.Fatalf("alert: Initialize iptables: %v", err)
 		}
-
-		t.Start()
-
+		if err := t.Start(); err != nil {
+			log.Fatalf("alert: Install iptables rules: %v", err)
+		}
 		log.Printf(`info: iptables rules inserted as follows.
 ---
 %s
 ---`, t.Show())
 	}
 
-	// serve until exit
-	sig := make(chan os.Signal)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-
 	log.Printf("info: Proxy servers stopping.")
 
-	// start shutdown process
-	if !*disableIPTables {
-		t.Stop()
-		log.Printf("info: iptables rules deleted.")
+	if t != nil {
+		if err := t.Stop(); err != nil {
+			log.Printf("error: Remove iptables rules: %v", err)
+		} else {
+			log.Printf("info: iptables rules deleted.")
+		}
 	}
-
-	if dnsProxy != nil {
-		dnsProxy.Stop()
-	}
+	dnsProxy.Stop()
 
 	log.Printf("info: go-transproxy exited.")
 }

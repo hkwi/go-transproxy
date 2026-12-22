@@ -1,24 +1,26 @@
 package transproxy
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/Sirupsen/logrus"
 	secop "github.com/fardog/secureoperator"
 	"github.com/miekg/dns"
 )
 
 type DNSProxy struct {
 	DNSProxyConfig
-	udpServer *dns.Server
-	tcpServer *dns.Server
-	udpClient *dns.Client // used for fowarding to internal DNS
-	tcpClient *dns.Client // used for fowarding to internal DNS
-	waitGroup *sync.WaitGroup
+	listeners []*dnsListener
+	udpClient *dns.Client
+	tcpClient *dns.Client
+}
+
+type dnsListener struct {
+	server   *dns.Server
+	stopping chan struct{}
 }
 
 type DNSProxyConfig struct {
@@ -34,195 +36,179 @@ type DNSProxyConfig struct {
 }
 
 func NewDNSProxy(c DNSProxyConfig) *DNSProxy {
-	// Suppress standard logger for secureoperator
-	logrus.SetLevel(logrus.ErrorLevel)
+	c.PublicDNS = withDNSPort(c.PublicDNS)
+	c.PrivateDNS = withDNSPort(c.PrivateDNS)
 
-	// fix dns address
-	if c.PublicDNS != "" {
-		_, _, err := net.SplitHostPort(c.PublicDNS)
-		if err != nil {
-			c.PublicDNS = net.JoinHostPort(c.PublicDNS, "53")
+	var domains []string
+	for _, domain := range c.NoProxyDomains {
+		if domain = strings.TrimSpace(domain); domain != "" {
+			domains = append(domains, strings.ToLower(dns.Fqdn(domain)))
 		}
 	}
-	if c.PrivateDNS != "" {
-		_, _, err := net.SplitHostPort(c.PrivateDNS)
-		if err != nil {
-			c.PrivateDNS = net.JoinHostPort(c.PrivateDNS, "53")
-		}
-	}
-
-	// fix domains
-	var noProxyRoutes []string
-	for _, s := range c.NoProxyDomains {
-		if !strings.HasSuffix(s, ".") {
-			s += "."
-		}
-		noProxyRoutes = append(noProxyRoutes, s)
-	}
-	c.NoProxyDomains = noProxyRoutes
+	c.NoProxyDomains = domains
 
 	return &DNSProxy{
 		DNSProxyConfig: c,
-		udpServer:      nil,
-		tcpServer:      nil,
-		udpClient: &dns.Client{
-			Net:            "udp",
-			Timeout:        time.Duration(10) * time.Second,
-			SingleInflight: true,
-		},
-		tcpClient: &dns.Client{
-			Net:            "tcp",
-			Timeout:        time.Duration(10) * time.Second,
-			SingleInflight: true,
-		},
-		waitGroup: new(sync.WaitGroup),
+		udpClient:      &dns.Client{Net: "udp", Timeout: 10 * time.Second},
+		tcpClient:      &dns.Client{Net: "tcp", Timeout: 10 * time.Second},
 	}
+}
+
+func withDNSPort(addr string) string {
+	if addr != "" {
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return net.JoinHostPort(addr, "53")
+		}
+	}
+	return addr
 }
 
 func (s *DNSProxy) Start() error {
-	if !s.Enabled {
+	if !s.Enabled || (!s.EnableUDP && !s.EnableTCP) {
 		log.Printf("debug: Disabled category='DNS-Proxy'")
 		return nil
 	}
-
-	log.Printf("info: Start listener on %s category='DNS-Proxy'", s.ListenAddress)
-	if s.DNSOverHTTPSEnabled {
-		log.Printf("info: Use DNS-over-HTTPS service as public DNS category='DNS-Proxy'")
+	if len(s.listeners) != 0 {
+		return fmt.Errorf("DNS proxy already started")
 	}
-	if !s.DNSOverHTTPSEnabled && s.PublicDNS != "" {
-		log.Printf("info: Use %s as public DNS category='DNS-Proxy'", s.PublicDNS)
+
+	var doh dns.Handler
+	if s.DNSOverHTTPSEnabled {
+		provider, err := secop.NewGDNSProvider(s.Endpoint, &secop.GDNSOptions{Pad: true})
+		if err != nil {
+			return fmt.Errorf("initialize DNS-over-HTTPS: %v", err)
+		}
+		doh = dns.HandlerFunc(secop.NewHandler(provider, &secop.HandlerOptions{}).Handle)
+		log.Printf("info: Using DNS-over-HTTPS category='DNS-Proxy'")
+	} else if s.PublicDNS != "" {
+		log.Printf("info: Using public DNS %s category='DNS-Proxy'", s.PublicDNS)
 	}
 	if s.PrivateDNS != "" {
-		log.Printf("info: Use %s as private DNS for %s domains category='DNS-Proxy'", s.PrivateDNS, s.NoProxyDomains)
+		log.Printf("info: Using private DNS %s category='DNS-Proxy'", s.PrivateDNS)
+	} else if s.PublicDNS == "" && doh == nil {
+		return fmt.Errorf("DNS proxy requires an upstream")
 	}
 
-	// Prepare external DNS handler
-	provider, err := secop.NewGDNSProvider(s.Endpoint, &secop.GDNSOptions{
-		Pad: true,
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		s.handle(w, req, doh)
 	})
-
-	if err != nil {
-		log.Fatal("alert: %s category='DNS-Proxy'", err)
+	for _, transport := range []struct {
+		name    string
+		enabled bool
+	}{{"udp", s.EnableUDP}, {"tcp", s.EnableTCP}} {
+		if !transport.enabled {
+			continue
+		}
+		listener, err := startDNSListener(s.ListenAddress, transport.name, handler)
+		if err != nil {
+			s.Stop()
+			return fmt.Errorf("start %s DNS listener on %s: %v", transport.name, s.ListenAddress, err)
+		}
+		s.listeners = append(s.listeners, listener)
+		log.Printf("info: Started %s listener on %s category='DNS-Proxy'", transport.name, s.ListenAddress)
 	}
-
-	options := &secop.HandlerOptions{}
-	publicOverHTTPSHandler := secop.NewHandler(provider, options)
-
-	// Setup DNS Handler
-	dnsHandle := func(w dns.ResponseWriter, req *dns.Msg) {
-		if len(req.Question) == 0 {
-			dns.HandleFailed(w, req)
-			return
-		}
-
-		// access logging
-		host, _, _ := net.SplitHostPort(w.RemoteAddr().String())
-		log.Printf("info: category='DNS-Proxy' remoteAddr='%s' questionName='%s' questionType='%s'", host, req.Question[0].Name, dns.TypeToString[req.Question[0].Qtype])
-
-		// Resolve by proxied private DNS
-		for _, domain := range s.NoProxyDomains {
-			log.Printf("debug: Checking DNS route, request: %s, no_proxy: %s", req.Question[0].Name, domain)
-			if strings.HasSuffix(req.Question[0].Name, domain) {
-				log.Printf("debug: Matched! Routing to private DNS, request: %s, no_proxy: %s", req.Question[0].Name, domain)
-				s.handlePrivate(w, req)
-				return
-			}
-		}
-
-		// Resolve by public DNS over HTTPS over http proxy
-		if s.DNSOverHTTPSEnabled {
-			publicOverHTTPSHandler.Handle(w, req)
-			return
-		}
-
-		// Resolve by specified public DNS over http proxy
-		s.handlePublic(w, req)
-	}
-
-	dns.HandleFunc(".", dnsHandle)
-
-	// Start DNS Server
-
-	if s.EnableUDP {
-		s.udpServer = &dns.Server{
-			Addr:       s.ListenAddress,
-			Net:        "udp",
-			TsigSecret: nil,
-		}
-	}
-	if s.EnableTCP {
-		s.tcpServer = &dns.Server{
-			Addr:       s.ListenAddress,
-			Net:        "tcp",
-			TsigSecret: nil,
-		}
-	}
-
-	go func() {
-		if s.udpServer != nil {
-			if err := s.udpServer.ListenAndServe(); err != nil {
-				log.Fatal("alert: %s", err.Error())
-			}
-		}
-		if s.tcpServer != nil {
-			if err := s.tcpServer.ListenAndServe(); err != nil {
-				log.Fatal("alert: %s", err.Error())
-			}
-		}
-	}()
-
 	return nil
 }
 
-func (s *DNSProxy) handlePublic(w dns.ResponseWriter, req *dns.Msg) {
-	log.Printf("debug: DNS request. %#v, %s", req, req)
-
-	// Need to use TCP because of using TCP-Proxy
-	resp, _, err := s.tcpClient.Exchange(req, s.PublicDNS)
-	if err != nil {
-		log.Printf("warn: DNS Client failed. %s, %#v, %s", err.Error(), req, req)
-		dns.HandleFailed(w, req)
-		return
+func startDNSListener(addr, network string, handler dns.Handler) (*dnsListener, error) {
+	ready := make(chan error, 1)
+	started := false
+	listener := &dnsListener{
+		stopping: make(chan struct{}),
+		server: &dns.Server{
+			Addr: addr, Net: network, Handler: handler,
+			NotifyStartedFunc: func() {
+				started = true
+				ready <- nil
+			},
+		},
 	}
-	w.WriteMsg(resp)
+	go func() {
+		err := listener.server.ListenAndServe()
+		if !started {
+			ready <- err
+			return
+		}
+		select {
+		case <-listener.stopping:
+		default:
+			log.Printf("error: %s DNS listener on %s stopped: %v category='DNS-Proxy'", network, addr, err)
+		}
+	}()
+	if err := <-ready; err != nil {
+		return nil, err
+	}
+	return listener, nil
 }
 
-func (s *DNSProxy) handlePrivate(w dns.ResponseWriter, req *dns.Msg) {
-	var c *dns.Client
-	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
-		c = s.tcpClient
-	} else {
-		c = s.udpClient
-	}
-
-	log.Printf("debug: DNS request. %#v, %s", req, req)
-
-	resp, _, err := c.Exchange(req, s.PrivateDNS)
-	if err != nil {
-		log.Printf("warn: DNS Client failed. %s, %#v, %s", err.Error(), req, req)
+func (s *DNSProxy) handle(w dns.ResponseWriter, req *dns.Msg, doh dns.Handler) {
+	if len(req.Question) == 0 {
 		dns.HandleFailed(w, req)
 		return
 	}
-	w.WriteMsg(resp)
+	q := req.Question[0]
+	host, _, _ := net.SplitHostPort(w.RemoteAddr().String())
+	log.Printf("info: category='DNS-Proxy' remoteAddr='%s' questionName='%s' questionType='%s'", host, q.Name, dns.TypeToString[q.Qtype])
+
+	if s.usePrivateDNS(q.Name, s.PublicDNS != "" || doh != nil) {
+		if s.PrivateDNS == "" {
+			log.Printf("warn: No private DNS for %s category='DNS-Proxy'", q.Name)
+			dns.HandleFailed(w, req)
+			return
+		}
+		client := s.udpClient
+		if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
+			client = s.tcpClient
+		}
+		forwardDNS(w, req, client, s.PrivateDNS)
+	} else if doh != nil {
+		doh.ServeDNS(w, req)
+	} else {
+		forwardDNS(w, req, s.tcpClient, s.PublicDNS)
+	}
+}
+
+func (s *DNSProxy) usePrivateDNS(name string, hasPublicUpstream bool) bool {
+	if !hasPublicUpstream {
+		return true
+	}
+	name = strings.ToLower(dns.Fqdn(name))
+	for _, domain := range s.NoProxyDomains {
+		if strings.HasPrefix(domain, ".") && domain != "." {
+			if strings.HasSuffix(name, domain) {
+				return true
+			}
+		} else if dns.IsSubDomain(domain, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func forwardDNS(w dns.ResponseWriter, req *dns.Msg, client *dns.Client, upstream string) {
+	resp, _, err := client.Exchange(req, upstream)
+	if err == dns.ErrTruncated && resp != nil && resp.Id == req.Id && resp.Response && resp.Truncated {
+		truncated := new(dns.Msg).SetRcode(req, resp.Rcode)
+		truncated.Truncated = true
+		truncated.RecursionAvailable = resp.RecursionAvailable
+		resp, err = truncated, nil
+	}
+	if err != nil {
+		log.Printf("warn: DNS query for %s via %s to %s failed: %v category='DNS-Proxy'", req.Question[0].Name, client.Net, upstream, err)
+		dns.HandleFailed(w, req)
+		return
+	}
+	if err := w.WriteMsg(resp); err != nil {
+		log.Printf("warn: DNS response for %s failed: %v category='DNS-Proxy'", req.Question[0].Name, err)
+	}
 }
 
 func (s *DNSProxy) Stop() {
-	if !s.Enabled {
-		return
-	}
-
-	log.Printf("info: Shutting down DNS service on interrupt\n")
-
-	if s.udpServer != nil {
-		if err := s.udpServer.Shutdown(); err != nil {
-			log.Printf("error: %s", err.Error())
+	for _, listener := range s.listeners {
+		close(listener.stopping)
+		if err := listener.server.Shutdown(); err != nil {
+			log.Printf("error: Shut down %s DNS listener: %v category='DNS-Proxy'", listener.server.Net, err)
 		}
-		s.udpServer = nil
 	}
-	if s.tcpServer != nil {
-		if err := s.tcpServer.Shutdown(); err != nil {
-			log.Printf("error: %s", err.Error())
-		}
-		s.tcpServer = nil
-	}
+	s.listeners = nil
 }
