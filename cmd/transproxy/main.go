@@ -359,6 +359,11 @@ func useDNSProxy() bool {
 }
 
 func redirectConfigFromFlags() (*transproxy.IPTablesConfig, error) {
+	dnsEnabled := useDNSProxy()
+	dest, err := dnsInterceptDestinationFromFlags(dnsEnabled)
+	if err != nil {
+		return nil, err
+	}
 	if *explicitProxyOnly || *disableIPTables {
 		return nil, nil
 	}
@@ -366,11 +371,10 @@ func redirectConfigFromFlags() (*transproxy.IPTablesConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("-tcp-proxy-dports: %v", err)
 	}
-	dnsEnabled := useDNSProxy()
 	c := &transproxy.IPTablesConfig{
 		DNSUDPEnabled:           dnsEnabled && *dnsEnableUDP,
 		DNSTCPEnabled:           dnsEnabled && *dnsEnableTCP,
-		DNSInterceptDestination: *dnsInterceptDestination,
+		DNSInterceptDestination: dest,
 		TCPDPorts:               tcpDPorts,
 	}
 	redirectDNS := c.DNSUDPEnabled || c.DNSTCPEnabled
@@ -398,6 +402,32 @@ func redirectConfigFromFlags() (*transproxy.IPTablesConfig, error) {
 		*entry.port = port
 	}
 	return c, nil
+}
+
+func dnsInterceptDestinationFromFlags(dnsEnabled bool) (string, error) {
+	const flag = "-dns-intercept-destination"
+	dest := *dnsInterceptDestination
+	if dest == "" {
+		return "", nil
+	}
+	if err := transproxy.ValidateDNSInterceptDestination(dest); err != nil {
+		return "", fmt.Errorf("%s: %v", flag, err)
+	}
+	var reason string
+	switch {
+	case *explicitProxyOnly:
+		reason = "-explicit-proxy-only is set"
+	case *disableIPTables:
+		reason = "-disable-iptables is set"
+	case !dnsEnabled:
+		reason = "no DNS upstream is configured"
+	case !*dnsEnableTCP && !*dnsEnableUDP:
+		reason = "both DNS transports are disabled"
+	default:
+		return dest, nil
+	}
+	log.Printf("warn: Ignoring %s: %s", flag, reason)
+	return "", nil
 }
 
 func parseRedirectListenPort(addr string) (int, error) {

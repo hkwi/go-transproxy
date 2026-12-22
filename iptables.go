@@ -75,16 +75,8 @@ func iptablesRules(c *IPTablesConfig) ([][]string, error) {
 
 	match := []string{"--dport", "53"}
 	if dest := c.DNSInterceptDestination; dest != "" {
-		ip := net.ParseIP(dest)
-		if ip == nil {
-			var err error
-			ip, _, err = net.ParseCIDR(dest)
-			if err != nil {
-				return nil, fmt.Errorf("invalid DNS interception destination %q", dest)
-			}
-		}
-		if ip.To4() == nil || strings.Contains(dest, ":") {
-			return nil, fmt.Errorf("DNS interception requires an IPv4 destination: %q", dest)
+		if err := ValidateDNSInterceptDestination(dest); err != nil {
+			return nil, err
 		}
 		match = append(match, "-d", dest)
 	}
@@ -102,6 +94,24 @@ func iptablesRules(c *IPTablesConfig) ([][]string, error) {
 		rules = append(rules, redirect(OUTPUT, "tcp", c.TCPToPort, "-d", host, "--dport", port))
 	}
 	return rules, nil
+}
+
+func ValidateDNSInterceptDestination(dest string) error {
+	if dest == "" {
+		return nil
+	}
+	ip := net.ParseIP(dest)
+	if ip == nil {
+		var err error
+		ip, _, err = net.ParseCIDR(dest)
+		if err != nil {
+			return fmt.Errorf("invalid DNS interception destination %q", dest)
+		}
+	}
+	if ip.To4() == nil || strings.Contains(dest, ":") {
+		return fmt.Errorf("DNS interception requires an IPv4 destination: %q", dest)
+	}
+	return nil
 }
 
 func redirect(chain, protocol string, toPort int, match ...string) []string {

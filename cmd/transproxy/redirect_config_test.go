@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"log"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -78,6 +81,75 @@ func TestRunProxiesValidatesRedirectPortsBeforeListening(t *testing.T) {
 			defer withRedirectTestFlags(t, map[string]string{flag: "true"})()
 			if c, err := redirectConfigFromFlags(); err != nil || c != nil {
 				t.Fatalf("should not parse disabled redirects, got %+v (%v)", c, err)
+			}
+		})
+	}
+}
+
+func TestRedirectConfigWarnsWhenDNSInterceptDestinationIsUnused(t *testing.T) {
+	const dest = "192.0.2.0/24"
+	defer withRedirectTestFlags(t, map[string]string{
+		"dns-intercept-destination": dest, "private-dns": "192.0.2.53", "public-dns": "",
+		"dns-over-https-enabled": "false", "dns-tcp": "true", "dns-udp": "true",
+		"explicit-proxy-only": "false", "disable-iptables": "false",
+	})()
+	for _, tc := range []struct {
+		name, warning string
+		flags         map[string]string
+	}{
+		{name: "active"},
+		{name: "unset", flags: map[string]string{"dns-intercept-destination": "", "disable-iptables": "true"}},
+		{"explicit only", "-explicit-proxy-only", map[string]string{"explicit-proxy-only": "true"}},
+		{"manual rules", "-disable-iptables", map[string]string{"disable-iptables": "true"}},
+		{"no upstream", "no DNS upstream", map[string]string{"private-dns": ""}},
+		{"no transports", "both DNS transports are disabled", map[string]string{"dns-tcp": "false", "dns-udp": "false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer withRedirectTestFlags(t, tc.flags)()
+			var output bytes.Buffer
+			log.SetOutput(&output)
+			defer log.SetOutput(os.Stderr)
+			c, err := redirectConfigFromFlags()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.warning == "" {
+				if output.Len() != 0 {
+					t.Fatalf("unexpected warning: %s", output.String())
+				}
+				if tc.name == "active" && (c == nil || c.DNSInterceptDestination != dest) {
+					t.Fatalf("active destination lost: %+v", c)
+				}
+				return
+			}
+			if got := output.String(); !strings.Contains(got, "warn: Ignoring -dns-intercept-destination:") || !strings.Contains(got, tc.warning) {
+				t.Fatalf("expected an unused destination warning containing %q, got %s", tc.warning, got)
+			}
+			if c != nil && c.DNSInterceptDestination != "" {
+				t.Fatalf("ignored destination leaked into redirect configuration: %+v", c)
+			}
+		})
+	}
+}
+
+func TestRunProxiesValidatesDNSInterceptDestinationBeforeListening(t *testing.T) {
+	defer withRedirectTestFlags(t, map[string]string{
+		"dns-intercept-destination": "2001:db8::53", "metrics-listen": "must-not-bind",
+		"explicit-proxy-only": "false", "disable-iptables": "false", "private-dns": "192.0.2.53",
+	})()
+	for _, tc := range []struct {
+		name  string
+		flags map[string]string
+	}{
+		{name: "active"},
+		{"explicit only", map[string]string{"explicit-proxy-only": "true"}},
+		{"manual rules", map[string]string{"disable-iptables": "true"}},
+		{"no upstream", map[string]string{"private-dns": "", "public-dns": "", "dns-over-https-enabled": "false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer withRedirectTestFlags(t, tc.flags)()
+			if err := runProxies(colog.LInfo, nil); err == nil || !strings.Contains(err.Error(), "-dns-intercept-destination:") || !strings.Contains(err.Error(), "IPv4") {
+				t.Fatalf("expected invalid DNS interception destination before any bind, got %v", err)
 			}
 		})
 	}

@@ -45,6 +45,24 @@ func TestIPTablesDNSRulesMatchEnabledTransports(t *testing.T) {
 	}
 }
 
+func TestIPTablesValidatesDNSInterceptDestination(t *testing.T) {
+	for _, dest := range []string{"", "192.0.2.53", "192.0.2.0/24", "0.0.0.0/0"} {
+		rules, err := iptablesRules(&IPTablesConfig{DNSUDPEnabled: true, DNSToPort: 3131, DNSInterceptDestination: dest})
+		if err != nil {
+			t.Fatalf("rejected IPv4 destination %q: %v", dest, err)
+		}
+		dnsRule := strings.Join(rules[len(rules)-1], " ")
+		if dest == "" && strings.Contains(dnsRule, " -d ") || dest != "" && !strings.Contains(dnsRule, " -d "+dest+" ") {
+			t.Errorf("unexpected destination match for %q: %s", dest, dnsRule)
+		}
+	}
+	for _, dest := range []string{"resolver.test", "192.0.2.53:53", "192.0.2.0/33", "2001:db8::53", "2001:db8::/32", "::ffff:192.0.2.53"} {
+		if _, err := iptablesRules(&IPTablesConfig{DNSTCPEnabled: true, DNSToPort: 3131, DNSInterceptDestination: dest}); err == nil {
+			t.Errorf("accepted invalid interception destination %q", dest)
+		}
+	}
+}
+
 type fakeIPTables struct {
 	rules, inserted, deleted                 []string
 	failOnExists, failOnInsert, failOnDelete string
