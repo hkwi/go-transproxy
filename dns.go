@@ -1,6 +1,7 @@
 package transproxy
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -198,12 +199,6 @@ func forwardDNS(w *dnsObservation, req *dns.Msg, client *dns.Client, upstream st
 	if resp != nil {
 		w.upstreamID = dnsID(resp.Id)
 	}
-	if err == dns.ErrTruncated && resp != nil && resp.Id == req.Id && resp.Response && resp.Truncated {
-		truncated := new(dns.Msg).SetRcode(req, resp.Rcode)
-		truncated.Truncated = true
-		truncated.RecursionAvailable = resp.RecursionAvailable
-		resp, err = truncated, nil
-	}
 	if err != nil {
 		w.failure = upstreamFailure(err)
 		if resp != nil && resp.Id != req.Id {
@@ -217,9 +212,13 @@ func forwardDNS(w *dnsObservation, req *dns.Msg, client *dns.Client, upstream st
 }
 
 func (s *DNSProxy) Stop() {
+	const shutdownTimeout = 2 * time.Second
 	for _, listener := range s.listeners {
 		close(listener.stopping)
-		if err := listener.server.Shutdown(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		err := listener.server.ShutdownContext(ctx)
+		cancel()
+		if err != nil {
 			log.Printf("error: Shut down %s DNS listener: %v category='DNS-Proxy'", listener.server.Net, err)
 		}
 	}

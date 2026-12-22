@@ -1,7 +1,10 @@
 package transproxy
 
 import (
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -69,7 +72,7 @@ func TestDNSProxyPrivateOnlyOnBothTransports(t *testing.T) {
 		resp, _, err := client.Exchange(query, testDNSAddress(l))
 		switch l.server.Net {
 		case "udp":
-			if err != dns.ErrTruncated || resp == nil || !resp.Truncated || resp.Id != query.Id {
+			if err != nil || resp == nil || !resp.Truncated || resp.Id != query.Id {
 				t.Fatalf("expected truncated UDP response with matching ID, got %v (%v)", resp, err)
 			}
 		case "tcp":
@@ -79,6 +82,65 @@ func TestDNSProxyPrivateOnlyOnBothTransports(t *testing.T) {
 		default:
 			t.Fatalf("unexpected listener %s", l.server.Net)
 		}
+	}
+}
+
+func TestDNSListenerTCPIdleConnectionDoesNotBlockQueries(t *testing.T) {
+	listener, err := startDNSListener("127.0.0.1:0", "tcp", dns.HandlerFunc(testDNSAnswer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer (&DNSProxy{listeners: []*dnsListener{listener}}).Stop()
+	addr := testDNSAddress(listener)
+	idle, err := net.DialTimeout("tcp", addr, testDNSDeadline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	if err := idle.SetReadDeadline(time.Now().Add(2 * testDNSDeadline)); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &dns.Client{Net: "tcp", Timeout: testDNSDeadline / 2}
+	query := testDNSQuery(1001, "parallel.test.")
+	resp, _, err := client.Exchange(query, addr)
+	if err != nil || resp.Id != query.Id || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("expected a TCP answer while another connection is idle, got %v (%v)", resp, err)
+	}
+
+	var b [1]byte
+	if n, err := idle.Read(b[:]); n != 0 || err != io.EOF {
+		t.Fatalf("expected server to close the idle connection after its read timeout, got %d bytes (%v)", n, err)
+	}
+}
+
+func TestDNSProxyForwardsDoHAnswer(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("name") != "resolver.test." || r.URL.Query().Get("type") != "1" {
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"Status":0,"Question":[{"name":"resolver.test.","type":1}],"Answer":[{"name":"resolver.test.","type":1,"TTL":60,"data":"192.0.2.10"}]}`)
+	}))
+	defer upstream.Close()
+	proxy := NewDNSProxy(DNSProxyConfig{
+		Enabled: true, EnableUDP: true, ListenAddress: "127.0.0.1:0",
+		DNSOverHTTPSEnabled: true, Endpoint: upstream.URL,
+	})
+	if err := proxy.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Stop()
+	client := &dns.Client{Net: "udp", Timeout: testDNSDeadline}
+	query := testDNSQuery(1001, "resolver.test.")
+	resp, _, err := client.Exchange(query, testDNSAddress(proxy.listeners[0]))
+	if err != nil || resp.Id != query.Id || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("expected the DoH answer, got %v (%v)", resp, err)
+	}
+	a, ok := resp.Answer[0].(*dns.A)
+	if !ok || !a.A.Equal(net.IPv4(192, 0, 2, 10)) {
+		t.Fatalf("unexpected DoH answer: %v", resp.Answer[0])
 	}
 }
 
